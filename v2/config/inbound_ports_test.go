@@ -50,7 +50,7 @@ func mixedInbounds(t *testing.T, settings string) map[string]*option.HTTPMixedIn
 const ports = `"mixed-port":12334,"lan-sharing-port":12338,"redirect-port":12336,"direct-port":12337,"lan-sharing-password":"s3cret"`
 
 func asksTheSecret(opts *option.HTTPMixedInboundOptions) bool {
-	return len(opts.Users) == 1 && opts.Users[0].Username == ProxyUser && opts.Users[0].Password == "s3cret"
+	return len(opts.Users) == 2 && opts.Users[0].Username == ProxyUser && opts.Users[0].Password == "s3cret" && opts.Users[1].Username == "hiddify" && opts.Users[1].Password == "s3cret"
 }
 
 func TestVPNModeOpensNoPort(t *testing.T) {

@@ -10,7 +10,11 @@ import (
 )
 
 // ProxyUser is the user name of the mixed port; its password is the proxy secret.
-const ProxyUser = "hiddify"
+// TipPro: the customer-facing name is tippro; the legacy upstream name is still
+// accepted with the same secret so old QR codes and saved proxy settings work.
+const ProxyUser = "tippro"
+
+const legacyProxyUser = "hiddify"
 
 // InboundAppTag is the app's own port in VPN mode (HiddifyOptions.AppProxyPort).
 const InboundAppTag = "app-in"
@@ -50,7 +54,7 @@ func secretUsers(secret string) []auth.User {
 	if secret == "" {
 		return nil
 	}
-	return []auth.User{{Username: ProxyUser, Password: secret}}
+	return []auth.User{{Username: ProxyUser, Password: secret}, {Username: legacyProxyUser, Password: secret}}
 }
 
 // proxyListener is one address and port a mixed inbound listens on, with the users it asks for.
