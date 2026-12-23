@@ -1,0 +1,64 @@
+name: TipCore Android
+# TipPro's own core build: Android only. Runs the DNS group test (a query
+# must not fail at once while the chosen proxy is still connecting), builds
+# hiddify-lib-android.tar.gz (the asset TipClient's Makefile downloads,
+# holding hiddify-core.aar with the com.hiddify.core sing-ffi bindings)
+# and publishes it to the release named by the tag input.
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to publish the Android core tarball to"
+        required: true
+        default: "v6.2.1-tippro.1"
+permissions:
+  contents: write
+jobs:
+  android:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          submodules: recursive
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          check-latest: false
+      - name: Setup Java
+        uses: actions/setup-java@v3
+        with:
+          distribution: 'zulu'
+          java-version: '17'
+      - name: Setup Android NDK
+        id: setup-ndk
+        uses: nttld/setup-ndk@v1
+        with:
+          ndk-version: r28
+      - name: Test DNS group with no ready detour
+        working-directory: hiddify-sing-box
+        run: go test -tags "$(sed -n 's/^TAGS ?= //p' Makefile)" -ldflags=-checklinkname=0 ./dns/transport/ -run 'TestH_Group' -count=1
+      - name: Build core config package
+        run: go build -tags "$(make -s print-TAGS)" ./v2/config/
+      - name: Build Android core
+        run: make android
+        env:
+          ANDROID_NDK_HOME: ${{ steps.setup-ndk.outputs.ndk-path }}
+          JAVA_HOME: /usr/lib/jvm/java-17-openjdk-amd64
+      - name: Package
+        working-directory: bin
+        run: |
+          test -f hiddify-core.aar
+          tar -czvf hiddify-lib-android.tar.gz hiddify-core.aar
+          sha256sum hiddify-lib-android.tar.gz > hiddify-lib-android.tar.gz.sha256
+          cat hiddify-lib-android.tar.gz.sha256
+          tar -tzf hiddify-lib-android.tar.gz
+      - name: Publish release asset
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="${{ inputs.tag }}"
+          gh release view "$tag" >/dev/null 2>&1 || gh release create "$tag" --title "TipCore $tag" --notes "TipPro Android core: hiddify-core v6.2.1 with the DNS group fix (a query no longer fails at once while the chosen proxy is still connecting) and the tippro proxy username (legacy username still accepted). Built from ${{ github.sha }}."
+          gh release upload "$tag" bin/hiddify-lib-android.tar.gz bin/hiddify-lib-android.tar.gz.sha256 --clobber
