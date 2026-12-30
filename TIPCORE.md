@@ -26,6 +26,12 @@ TipCore is Armin's fork of [hiddify/hiddify-core](https://github.com/hiddify/hid
 - `.github/workflows/tipcore-android.yml` tests the DNS group, builds the
   Android core and publishes `hiddify-lib-android.tar.gz` (+ `.sha256`) to a
   release. TipClient's Makefile downloads that asset for Android.
+- Balancer stickiness: the lowest group keeps a working protocol for two
+  minutes, and a rival must beat it by more than 15% and 30 ms in two
+  consecutive measurements before it takes the selection, so one fast ping
+  on a jittery cellular network does not hop between protocols of the same
+  server (in TipSingBox: `min_stay`, `switch_confirmations`). The exit IP
+  info is also looked up once per server address, not once per protocol.
 - DNS group: when no server's detour is ready yet (the balancer picked a
   proxy that is still connecting, such as SSH), the sequential group asks
   the servers anyway instead of failing every query at once with

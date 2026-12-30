@@ -27,7 +27,7 @@ import (
 // 59 ms member over a 25 ms one.
 const (
 	BalancerTolerance      uint16 = 30
-	BalancerToleranceRatio        = 0.2
+	BalancerToleranceRatio        = 0.15
 )
 
 const (
@@ -320,6 +320,12 @@ func setOutbounds(ctx context.Context, options *option.Options, input *option.Op
 			// IdleTimeout: badoption.Duration(opt.URLTestIdleTimeout.Duration()),
 			Tolerance:      BalancerTolerance,
 			ToleranceRatio: BalancerToleranceRatio,
+			// a working protocol is kept: it stays two minutes, and a rival must beat it by
+			// more than the tolerance in two consecutive measurements, so one fast ping on a
+			// jittery cellular network does not hop the selection between protocols of the
+			// same server (TipPro device log, 2026-12-28)
+			MinStay:             badoption.Duration(120 * time.Second),
+			SwitchConfirmations: 2,
 			// IdleTimeout:               badoption.Duration(opt.URLTestInterval.Duration().Nanoseconds() * 3),
 			InterruptExistConnections: true,
 		},

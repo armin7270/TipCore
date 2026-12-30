@@ -174,6 +174,12 @@ func balanceGroupOptions(opt *HiddifyOptions, tags []string) *option.BalancerOut
 		options.Tolerance = BalancerTolerance
 		options.ToleranceRatio = 0.5
 	}
+	if options.Strategy == balancer.StrategyLowestDelay {
+		// as for the lowest group: a working protocol stays two minutes and a rival must
+		// beat it in two consecutive measurements (see builder.go)
+		options.MinStay = badoption.Duration(120 * time.Second)
+		options.SwitchConfirmations = 2
+	}
 	return options
 }
 
