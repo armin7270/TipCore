@@ -13,6 +13,8 @@ Changed
 
 Fixed
 ~~~~~
+- TipPro's TUN has its own addresses (172.19.77.1/28, fd74:6970:7072::1/126) instead of
+  sing-box's defaults, so it starts while another sing-box VPN (Hiddify, WhiteAesther) runs.
 - A diagnostics report no longer holds private keys of the settings, such as those of
   WARP configs kept as JSON text; anything that looks like a key is hidden
   (hiddify-app #3023).

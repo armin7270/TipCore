@@ -41,6 +41,26 @@ func TestKillSwitchMark(t *testing.T) {
 	}
 }
 
+// TipPro's TUN addresses are its own, never sing-box's defaults: another sing-box VPN
+// (Hiddify, WhiteAesther) holding 172.19.0.1/28 + fdfe:dcba:9876::1/126 must not stop the TUN.
+func TestTunAddressesAreTipProOwn(t *testing.T) {
+	want := []string{"172.19.77.1/28", "fd74:6970:7072::1/126"}
+	if len(TunAddresses) != len(want) {
+		t.Fatalf("TunAddresses %v", TunAddresses)
+	}
+	for i, prefix := range TunAddresses {
+		if prefix.String() != want[i] {
+			t.Fatalf("TunAddresses[%d] = %s, want %s", i, prefix, want[i])
+		}
+	}
+	if TunDNSAddress().String() != "172.19.77.2" {
+		t.Fatalf("TunDNSAddress %s", TunDNSAddress())
+	}
+	if !tunIPv4Network.Contains(TunAddresses[0].Addr()) {
+		t.Fatal("tunIPv4Network does not hold the TUN address")
+	}
+}
+
 // The TUN keeps the addresses the firewall of Windows and macOS lets out.
 func TestTunAddressesInTheBuiltTun(t *testing.T) {
 	hopts := DefaultHiddifyOptions()

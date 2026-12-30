@@ -32,7 +32,7 @@ func TunStack(setting string) string {
 // whole address family out of the VPN, which is a typo far more often than a wish. extra (the mesh
 // VPNs' ranges) joins the list. The TUN's own networks (TunAddresses; its gateway is the DNS
 // server the system is given) are cut out of the result (a corporate 172.16.0.0/12 covers
-// 172.19.0.0/28), as are keep (the fake DNS's ranges, while it is on), and the rest is merged
+// 172.19.77.0/28), as are keep (the fake DNS's ranges, while it is on), and the rest is merged
 // into the fewest prefixes, nil for none.
 func routeExcludePrefixes(addresses []string, extra []netip.Prefix, keep ...netip.Prefix) ([]netip.Prefix, error) {
 	var excluded netipx.IPSetBuilder
@@ -120,7 +120,7 @@ func AutoRedirectFailed(options *option.Options, err error) bool {
 // VirtualNetworkPrefixes are the ranges of the mesh VPNs a TUN keeps out of its routes while
 // TunExcludeVirtualNetworks is on: Tailscale's addresses (the CGNAT range of RFC 6598, also its
 // MagicDNS 100.100.100.100) and its IPv6 ULA. Docker, WSL, Hyper-V and ZeroTier use private
-// ranges, which the TUN's own address (172.19.0.1/28) is in, so they stay with the bypass LAN
+// ranges, which the TUN's own address (172.19.77.1/28) is in, so they stay with the bypass LAN
 // rule.
 var VirtualNetworkPrefixes = []netip.Prefix{
 	netip.MustParsePrefix("100.64.0.0/10"),

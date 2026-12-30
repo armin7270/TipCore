@@ -678,11 +678,11 @@ func setInbound(options *option.Options, hopt *HiddifyOptions) error {
 		// switch hopt.IPv6Mode {
 		// case option.DomainStrategy(C.DomainStrategyIPv4Only):
 		// 	opts.Address = []netip.Prefix{
-		// 		netip.MustParsePrefix("172.19.0.1/28"),
+		// 		netip.MustParsePrefix("172.19.77.1/28"),
 		// 	}
 		// case option.DomainStrategy(dns.DomainStrategyUseIPv6):
 		// 	opts.Address = []netip.Prefix{
-		// 		netip.MustParsePrefix("fdfe:dcba:9876::1/126"),
+		// 		netip.MustParsePrefix("fd74:6970:7072::1/126"),
 		// 	}
 		// default:
 

@@ -13,8 +13,8 @@ import (
 var testOptions = Options{
 	AllowLAN: true,
 	TunAddresses: []netip.Prefix{
-		netip.MustParsePrefix("172.19.0.1/28"),
-		netip.MustParsePrefix("fdfe:dcba:9876::1/126"),
+		netip.MustParsePrefix("172.19.77.1/28"),
+		netip.MustParsePrefix("fd74:6970:7072::1/126"),
 	},
 	TunInterface: "hiddify-tun",
 	Marks:        []uint32{0x4869, 0x2024},
@@ -24,8 +24,8 @@ func TestPfRules(t *testing.T) {
 	rules := pfRules(testOptions)
 	want := []string{
 		"pass out quick on lo0 all # loopback",
-		"pass out quick inet from 172.19.0.0/28 to any # tunnel",
-		"pass out quick inet6 from fdfe:dcba:9876::/126 to any # tunnel",
+		"pass out quick inet from 172.19.77.0/28 to any # tunnel",
+		"pass out quick inet6 from fd74:6970:7072::/126 to any # tunnel",
 		"pass out quick proto { tcp udp } all user root # core",
 		"pass out quick inet proto udp from any port 68 to any port 67 # dhcp",
 		"pass out quick inet6 proto udp from any port 546 to any port 547 # dhcpv6",
@@ -147,7 +147,7 @@ func TestWfpFilters(t *testing.T) {
 		}
 	}
 	tunnel := perLayer[wfpConnectV4][1]
-	if len(tunnel.local) != 1 || tunnel.local[0] != netip.MustParsePrefix("172.19.0.0/28") {
+	if len(tunnel.local) != 1 || tunnel.local[0] != netip.MustParsePrefix("172.19.77.0/28") {
 		t.Fatalf("the tunnel passes by %v", tunnel.local)
 	}
 	if len(filters) > wfpMaxFilters {
