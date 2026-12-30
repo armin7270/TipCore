@@ -22,8 +22,8 @@ jobs:
         with:
           fetch-depth: 0
           submodules: recursive
-        - name: Update balancer submodule to tippro/v5 head
-          run: git submodule update --remote --checkout hiddify-sing-box
+      - name: Update balancer submodule to tippro/v5 head
+        run: git submodule update --remote --checkout hiddify-sing-box
       - name: Setup Go
         uses: actions/setup-go@v5
         with:
@@ -42,9 +42,9 @@ jobs:
       - name: Test DNS group with no ready detour
         working-directory: hiddify-sing-box
         run: go test -tags "$(sed -n 's/^TAGS ?= //p' Makefile)" -ldflags=-checklinkname=0 ./dns/transport/ -run 'TestH_Group' -count=1
-        - name: Test balancer stickiness
-          working-directory: hiddify-sing-box
-          run: go test -tags "$(sed -n 's/^TAGS ?= //p' Makefile)" -ldflags=-checklinkname=0 ./protocol/group/balancer/ -run 'TestH_Balancer' -count=1
+      - name: Test balancer stickiness
+        working-directory: hiddify-sing-box
+        run: go test -tags "$(sed -n 's/^TAGS ?= //p' Makefile)" -ldflags=-checklinkname=0 ./protocol/group/balancer/ -run 'TestH_Balancer' -count=1
       - name: Build core config package
         run: go build -tags "$(make -s print-TAGS)" ./v2/config/
       - name: Build Android core
