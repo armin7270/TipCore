@@ -214,6 +214,18 @@ func startServiceLocked(ctx context.Context, in *StartRequest) (coreResponse *Co
 	watch := newStopwatch("start")
 	SetCoreStatus(CoreStates_STARTING, MessageType_EMPTY, "")
 
+	// a start left behind by an earlier stop may still hold the cache lock: wait for
+	// it to close before this start opens the cache, instead of racing it and failing
+	// with "initialize cache-file: timeout" about ten seconds later
+	if _, err := waitAbandoned(ctx, abandonedStartWait); err != nil {
+		if errors.Is(err, errStopped) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return cancelledStart(err)
+		}
+		watch.done("failed: " + err.Error())
+		return errorWrapper(MessageType_START_SERVICE, err)
+	}
+	watch.step("waiting for a start left behind")
+
 	in, err = loadLastStartRequestIfNeeded(in)
 	if err != nil {
 		return errorWrapper(MessageType_ERROR_BUILDING_CONFIG, err)

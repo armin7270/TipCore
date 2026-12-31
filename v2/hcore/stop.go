@@ -2,6 +2,7 @@ package hcore
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	"github.com/hiddify/hiddify-core/v2/config"
@@ -16,7 +17,7 @@ var stoppable = append([]CoreStates{CoreStates_STARTING, CoreStates_HOT_RELOADIN
 func (s *CoreService) Stop(ctx context.Context, empty *hcommon.Empty) (*CoreInfoResponse, error) {
 	queue.Lock()
 	defer queue.Unlock()
-	if !startingLocked() {
+	if !startingLocked() && !abandonedPending() {
 		return &CoreInfoResponse{CoreState: currentCoreState(), MessageType: MessageType_ALREADY_STOPPED}, nil
 	}
 	queueStopLocked()
@@ -55,12 +56,15 @@ func stopLocked() (*CoreInfoResponse, error) {
 	setCoreStatusIf(stoppable, CoreStates_STOPPING, MessageType_EMPTY, "")
 	// taken out first: what reads the service (streams, commands) stops using it while it closes
 	ss := static.startedService.Swap(nil)
-	if ss == nil {
+	if ss == nil && !abandonedPending() {
 		return SetCoreStatus(CoreStates_STOPPED, MessageType_ALREADY_STOPPED, ""), nil
 	}
 	heartbeatStopped() // a stop asked for: not an end to report at the next start
 
-	err := closeService(ss)
+	var err error
+	if ss != nil {
+		err = closeService(ss)
+	}
 	watch.step("closing the service")
 	// router mode's forwarding goes back to what it was, once nothing routes through the TUN
 	restoreRouterHost()
@@ -72,10 +76,22 @@ func stopLocked() (*CoreInfoResponse, error) {
 		// of the next core (or of the app's own core, once this engine's process has ended).
 		Log(LogLevel_WARNING, LogType_CORE, "closing the service: ", err.Error())
 		dumpGoroutinesToFile(fmt.Sprint(sWorkingPath, "/data/goroutine-stop.log"))
-	} else {
+	}
+	// a start left behind by an earlier stop may still be closing over the cache
+	// lock: wait for it, bounded, and say so instead of a silent clean STOPPED
+	if _, waitErr := waitAbandoned(context.Background(), abandonedStopWait); waitErr != nil {
+		err = errors.Join(err, waitErr)
+	}
+	watch.step("waiting for a start left behind")
+	if err == nil {
+		// only once nothing is left closing: what a left-behind start set in the
+		// host is undone by its close, and the marker stays until then
 		engineClosed()
 	}
 	watch.done("core is stopped")
 
+	if err != nil {
+		return SetCoreStatus(CoreStates_STOPPED, MessageType_UNEXPECTED_ERROR, err.Error()), err
+	}
 	return SetCoreStatus(CoreStates_STOPPED, MessageType_EMPTY, ""), nil
 }

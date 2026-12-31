@@ -33,8 +33,10 @@ func queueRestartLocked(ctx context.Context, in *StartRequest) <-chan operationR
 	ctx = withStopSignalLocked(ctx)
 	return enqueueLocked(operationStart, "restart", func() (*CoreInfoResponse, error) {
 		log.Debug("[Service] Restarting")
-		if response, err := stopLocked(); err != nil {
-			return response, err
+		if _, err := stopLocked(); err != nil {
+			// not a reason to give the restart up: the start below waits for a
+			// left-behind instance the full bound before it opens the cache
+			log.Warn("restart: stopping: ", err)
 		}
 		if C.IsAndroid && static.HiddifyOptions.EnableTun {
 			sleepContext(ctx, time.Second)

@@ -92,6 +92,9 @@ func TestStopLeavesStuckStartBehind(t *testing.T) {
 	previousGrace := startInterruptGrace
 	startInterruptGrace = 300 * time.Millisecond
 	t.Cleanup(func() { startInterruptGrace = previousGrace })
+	previousStopWait := abandonedStopWait
+	abandonedStopWait = 300 * time.Millisecond
+	t.Cleanup(func() { abandonedStopWait = previousStopWait })
 
 	started := make(chan error, 1)
 	go func() {
@@ -108,7 +111,9 @@ func TestStopLeavesStuckStartBehind(t *testing.T) {
 	}()
 	select {
 	case err := <-stopped:
-		require.NoError(t, err)
+		// the stop does not wait for good, but it is not a clean stop either: the
+		// left-behind start is still closing, and the stop says so
+		require.ErrorIs(t, err, errAbandonedStillClosing)
 	case <-time.After(5 * time.Second):
 		t.Fatal("the stop waited for the stuck start")
 	}

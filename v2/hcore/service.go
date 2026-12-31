@@ -43,8 +43,9 @@ var extraServices = func() []adapter.LifecycleService {
 // not listen (hiddify-app#2688), and the operations run one at a time: waiting for it held up the
 // stop and every start after it, until the app was killed. So it is left behind: it is reported as
 // hung (hang.go), NewService returns errStartAbandoned, and the service it makes is closed when its
-// start ends, if ever. It is a service of its own, so nothing it does reaches the next one; what it
-// holds meanwhile (a port) makes the next start fail with that error instead of waiting.
+// start ends, if ever. It is registered until then (abandoned.go): the next stop waits for it
+// briefly and says so if it is still closing, and the next start waits for it before it opens
+// the cache, instead of racing what it holds (the cache lock, a port) and failing on that.
 func NewService(ctx context.Context, options option.Options, stop <-chan struct{}) (*daemon.StartedService, error) {
 	if stop == nil {
 		return buildService(ctx, options, nil, nil)
@@ -92,6 +93,9 @@ func NewService(ctx context.Context, options option.Options, stop <-chan struct{
 		case <-grace.C:
 			reportHang(fmt.Sprintf("it did not give up %s after a stop asked it to, and is left behind", startInterruptGrace), true)
 			abandoned.Store(true)
+			// remembered until it closes: the next stop and start wait for it
+			// (abandoned.go), so neither races what it still holds
+			closed := registerAbandoned()
 			go func() {
 				// still interrupted, should it get as far as a start it can give up
 				ticker := time.NewTicker(50 * time.Millisecond)
@@ -109,9 +113,11 @@ func NewService(ctx context.Context, options option.Options, stop <-chan struct{
 					}
 				}
 				Log(LogLevel_WARNING, LogType_CORE, "the start left behind has ended")
+				var closeErr error
 				if out.instance != nil {
-					closeService(out.instance)
+					closeErr = closeService(out.instance)
 				}
+				closed(closeErr)
 			}()
 			return nil, errStartAbandoned
 		}

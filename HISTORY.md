@@ -13,6 +13,11 @@ Changed
 
 Fixed
 ~~~~~
+- A start a stop left behind could still hold the cache database lock, so the next
+  start failed about ten seconds later with "initialize cache-file: timeout" and the
+  cache had to be deleted to connect again. The left-behind start is now remembered
+  until it closes: the next start waits for it before opening the cache, and a stop
+  that cannot wait it out reports an error instead of a clean stop.
 - A diagnostics report no longer holds private keys of the settings, such as those of
   WARP configs kept as JSON text; anything that looks like a key is hidden
   (hiddify-app #3023).
