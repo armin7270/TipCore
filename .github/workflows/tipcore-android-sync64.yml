@@ -1,0 +1,103 @@
+name: TipCore Android
+# TipPro's own core build: Android only. Runs the DNS group test (a query
+# must not fail at once while the chosen proxy is still connecting), builds
+# hiddify-lib-android.tar.gz (the asset TipClient's Makefile downloads,
+# holding hiddify-core.aar with the com.hiddify.core sing-ffi bindings)
+# and publishes it to the release named by the tag input.
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to publish the Android core tarball to"
+        required: true
+        default: "v6.4.0-tippro.1"
+permissions:
+  contents: write
+jobs:
+  android:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          submodules: recursive
+      - name: Update balancer submodule to tippro/v5 head
+        run: git submodule update --remote --checkout hiddify-sing-box
+      - name: Pin replace submodules and ray2sing to sync64 gitlinks
+        run: |
+          pin() {
+            dir="$1"; sha="$2"; url="$3"
+            if [ -e "$dir/.git" ]; then
+              git -C "$dir" fetch --depth=1 origin "$sha" || git -C "$dir" fetch origin
+              git -C "$dir" checkout -f "$sha"
+            else
+              rm -rf "$dir"
+              git clone --filter=blob:none "$url" "$dir"
+              git -C "$dir" checkout -f "$sha"
+            fi
+            test "$(git -C "$dir" rev-parse HEAD)" = "$sha"
+          }
+          pin "hiddify-sing-box/replace/MasterDnsVPN" be64558c1e8c5112fbe4c66c44349358bb9d0900 https://github.com/hiddify/MasterDnsVPN
+          pin "hiddify-sing-box/replace/amneziawg-go" 5ee75cd2de904d8ff5b543fc15404cb137ee67ae https://github.com/hiddify/amneziawg-go.git
+          pin "hiddify-sing-box/replace/gvisor" e8ce846fadca5e5e87c6612229fa4e57cb4f9c4c https://github.com/hiddify/gvisor.git
+          pin "hiddify-sing-box/replace/hmrd_multi_resolver_dns" 0649472276d40c893a3edfff205cb3fd2780ae2f https://github.com/hiddify/hmrd_multi_resolver_dns
+          pin "hiddify-sing-box/replace/psiphon-quic-go" 899e7de6c3bfb2ccb0544f79abad75e1b2aea4ac https://github.com/hiddify/psiphon-quic-go.git
+          pin "hiddify-sing-box/replace/psiphon-tls" 68dec182873d2249d6ceea445564998f3e3cbbe9 https://github.com/hiddify/psiphon-tls.git
+          pin "hiddify-sing-box/replace/quic-go" 1d7aa044ec0692b665b3ce15df412b80f8b1e0e6 https://github.com/hiddify/quic-go.git
+          pin "hiddify-sing-box/replace/sing" 26c2747521e69d78623b793195b254a0c0fe9532 https://github.com/hiddify/sing.git
+          pin "hiddify-sing-box/replace/sing-mux" 198931a3b2b626b4f695751a7139cfa2a29e0015 https://github.com/hiddify/sing-mux.git
+          pin "hiddify-sing-box/replace/sing-openconnect" d17ebd2821d799c71abbba0823fe570eb55d8f88 https://github.com/hiddify/sing-openconnect.git
+          pin "hiddify-sing-box/replace/sing-openvpn" abb19d4694381907aeb23b60d34b1155726a2dff https://github.com/hiddify/sing-openvpn.git
+          pin "hiddify-sing-box/replace/sing-quic" fec1bb4fed7ac40251d57a76053146be89930654 https://github.com/hiddify/sing-quic.git
+          pin "hiddify-sing-box/replace/sing-sstp" 264573e0d02b1c660ac61a50e011cf4b98631af6 https://github.com/hiddify/sing-sstp.git
+          pin "hiddify-sing-box/replace/sing-tailscale" 7521a19e3e83a2e438eec85a2195196c0fe8e07d https://github.com/hiddify/sing-tailscale.git
+          pin "hiddify-sing-box/replace/sing-trusttunnel" 5ee19ebbebe7172ca50a05bc6879bc67312e44fb https://github.com/hiddify/sing-trusttunnel.git
+          pin "hiddify-sing-box/replace/sing-tun" 9dd8e7efc625d07e670548be370e46b6ec098b73 https://github.com/hiddify/sing-tun.git
+          pin "hiddify-sing-box/replace/sing-vmess" 3206fca7d113fab51ebbb948c704e37db2aca9f5 https://github.com/hiddify/sing-vmess.git
+          pin "hiddify-sing-box/replace/sing-wireguard" 593f59eddd5de73323cc4af508b97abbde826309 https://github.com/hiddify/sing-wireguard.git
+          pin "hiddify-sing-box/replace/soar" 42a6377172a1618bd385fe9b713f049aeaa61a1f https://github.com/hiddify/soar
+          pin "ray2sing" 71a0c8fc8c3b6b763b399503fe158c649a1efeda https://github.com/hiddify/ray2sing.git
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          check-latest: false
+      - name: Setup Java
+        uses: actions/setup-java@v3
+        with:
+          distribution: 'zulu'
+          java-version: '17'
+      - name: Setup Android NDK
+        id: setup-ndk
+        uses: nttld/setup-ndk@v1
+        with:
+          ndk-version: r28
+      - name: Test DNS group with no ready detour
+        working-directory: hiddify-sing-box
+        run: go test -tags "$(sed -n 's/^TAGS ?= //p' Makefile)" -ldflags=-checklinkname=0 ./dns/transport/ -run 'TestH_Group' -count=1
+      - name: Test balancer stickiness
+        working-directory: hiddify-sing-box
+        run: go test -tags "$(sed -n 's/^TAGS ?= //p' Makefile)" -ldflags=-checklinkname=0 ./protocol/group/balancer/ -run 'TestH_Balancer' -count=1
+      - name: Build core config package
+        run: go build -tags "$(make -s print-TAGS)" ./v2/config/
+      - name: Build Android core
+        run: make android
+        env:
+          ANDROID_NDK_HOME: ${{ steps.setup-ndk.outputs.ndk-path }}
+          JAVA_HOME: /usr/lib/jvm/java-17-openjdk-amd64
+      - name: Package
+        working-directory: bin
+        run: |
+          test -f hiddify-core.aar
+          tar -czvf hiddify-lib-android.tar.gz hiddify-core.aar
+          sha256sum hiddify-lib-android.tar.gz > hiddify-lib-android.tar.gz.sha256
+          cat hiddify-lib-android.tar.gz.sha256
+          tar -tzf hiddify-lib-android.tar.gz
+      - name: Publish release asset
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="${{ inputs.tag }}"
+          gh release view "$tag" >/dev/null 2>&1 || gh release create "$tag" --title "TipCore $tag" --notes "TipPro Android core: hiddify-core v6.4.0 synced with TipPro deltas (aurora brand, balancer stickiness, cache-lock and IP-info 429 fixes). Built from ${{ github.sha }}."
+          gh release upload "$tag" bin/hiddify-lib-android.tar.gz bin/hiddify-lib-android.tar.gz.sha256 --clobber
