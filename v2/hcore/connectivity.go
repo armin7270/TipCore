@@ -212,6 +212,25 @@ func isGroupTag(box *sbox.Box, tag string) bool {
 // groupDelay is the aggregated delay of the lowest group; leaves are delays of its member proxies
 // (or of select when lowest is absent for a one-proxy profile).
 func decideConnectivity(groupDelay int32, isGroup bool, leaves []int32) CoreStates {
+	// With leaves known, only a leaf's own ping decides: the group's
+	// aggregated delay can lag a profile switch or a cycle in which every
+	// leaf failed, and STARTED was reported while no outbound carried
+	// traffic (TipPro Windows 1.0.42 device log, 2026-12-31).
+	if isGroup && len(leaves) > 0 {
+		pending := false
+		for _, delay := range leaves {
+			if pingAlive(delay) {
+				return CoreStates_STARTED
+			}
+			if !pingTimedOut(delay) {
+				pending = true
+			}
+		}
+		if pending {
+			return CoreStates_WAITING
+		}
+		return CoreStates_NO_AVAILABLE_PROXIES
+	}
 	if pingAlive(groupDelay) {
 		return CoreStates_STARTED
 	}

@@ -16,7 +16,7 @@ import (
 // IPv6 addresses. Nothing changes on a host with IPv4.
 
 // the TUN's own IPv4 network, which is no way out
-var tunIPv4Network = netip.MustParsePrefix("172.19.0.0/28")
+var tunIPv4Network = netip.MustParsePrefix("172.19.77.0/28")
 
 // hostHasIPv4 reports whether any interface has a usable IPv4 address. When the interfaces cannot
 // be listed (a sandbox, Android's restrictions) the host is taken to have IPv4: nothing is adapted.
@@ -49,7 +49,7 @@ var hostHasIPv4 = func() bool {
 // usableIPv4 says whether ip, an address of an interface that is up, is a way out over IPv4. The
 // TUN's own address is not; the TUN is told apart by being a layer-3 interface (no hardware
 // address), not by its range alone: Docker gives containers addresses in 172.19.0.0/16 too, and a
-// container at 172.19.0.2 was taken for IPv6-only, so the core preferred an IPv6 it did not have.
+// container at 172.19.77.2 was taken for IPv6-only, so the core preferred an IPv6 it did not have.
 func usableIPv4(ip netip.Addr, layer3 bool) bool {
 	ip = ip.Unmap()
 	if !ip.Is4() || ip.IsLoopback() || ip.IsLinkLocalUnicast() {

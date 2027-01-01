@@ -14,12 +14,18 @@ import (
 
 // TunAddresses are the addresses of the TUN the builder makes. What an app sends through the
 // tunnel leaves from them, so the firewall of Windows and macOS lets them out.
+//
+// They are TipPro's own, not sing-box's defaults (172.19.0.1/28, fdfe:dcba:9876::1/126):
+// Hiddify, WhiteAesther and every other sing-box VPN claim those, so a second such VPN already
+// running made the TUN fail to start ("set IPv6 address ... is in use by the interface ...").
+// 172.19.77.0/28 keeps the same private /16 family but a /28 no default claims, and the IPv6
+// ULA spells "tipr" (74 69 70 72), so TipPro coexists with those VPNs.
 var TunAddresses = []netip.Prefix{
-	netip.MustParsePrefix("172.19.0.1/28"),
+	netip.MustParsePrefix("172.19.77.1/28"),
 	// Always on the TUN when auto-routing. Without it, sing-tun installs no ::/0 and IPv6
 	// bypasses the VPN (NE builds guard this in Swift; admin_bgservice / desktop TUN must do it
 	// here). ipv6Mode only affects the DNS strategy.
-	netip.MustParsePrefix("fdfe:dcba:9876::1/126"),
+	netip.MustParsePrefix("fd74:6970:7072::1/126"),
 }
 
 // TunDNSAddress is the DNS server the TUN gives the system, the address after its own; any DNS

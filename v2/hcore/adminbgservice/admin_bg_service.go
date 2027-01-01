@@ -348,9 +348,9 @@ func (s *hiddifyAdminBG) closeRunning() error {
 }
 
 func makeTunnelConfig(in *AdminBgStartRequest) option.Options {
-	ips := []netip.Prefix{netip.MustParsePrefix("172.20.0.1/30")}
+	ips := []netip.Prefix{netip.MustParsePrefix("172.19.78.1/30")}
 	if in.Ipv6 {
-		ips = append(ips, netip.MustParsePrefix("fdfe:dcba:9876::1/126"))
+		ips = append(ips, netip.MustParsePrefix("fd74:6970:7072:1::1/126"))
 	}
 	return option.Options{
 		Log: &option.LogOptions{Level: "warn"},
