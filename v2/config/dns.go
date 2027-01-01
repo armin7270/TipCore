@@ -95,21 +95,26 @@ func remoteDNSRouteRule(opt *HiddifyOptions, detour string) (option.Rule, bool) 
 			},
 			RuleAction: option.RuleAction{
 				Action:       C.RuleActionTypeRoute,
-				RouteOptions: option.RouteActionOptions{Outbound: detour},
+				RouteOptions: option.RouteActionOptions{Outbound: option.OutboundReference{Tag: detour}},
 			},
 		},
 	}, true
 }
 
+// getDnsAddress is a DNS address of the settings as a URL: one without a scheme is a plain DNS server.
 func getDnsAddress(d string) string {
+	d = strings.TrimSpace(d)
 	// the system resolver is no host: "udp://local" was a server named "local"
 	if d == C.DNSTypeLocal {
 		return d
 	}
-	if !strings.Contains(d, "://") {
-		return "udp://" + d
+	if strings.Contains(d, "://") {
+		return d
 	}
-	return d
+	if ip, err := netip.ParseAddr(d); err == nil && ip.Is6() {
+		return "udp://[" + d + "]"
+	}
+	return "udp://" + d
 }
 
 func setDns(options *option.Options, opt *HiddifyOptions, staticIps *map[string][]string) error {
@@ -128,25 +133,26 @@ func setDns(options *option.Options, opt *HiddifyOptions, staticIps *map[string]
 	// in plain UDP outside the tunnel, for the ISP to see which resolver the user hides behind
 	// (hiddify-app#2682).
 	remoteResolver := DNSRemoteTagFallback
-	remote_dns, err := getDNSServerOptions(DNSRemoteTag, remoteAddr, remoteResolver, OutboundMainDetour)
+	remote_dns, err := getDNSServerOptions(DNSRemoteTag, remoteAddr, remoteResolver, opt.mainDetour())
 	if err != nil {
 		return err
 	}
-	remote_dns_fallback, err := getDNSServerOptions(DNSRemoteTagFallback, fallbackAddr, "", OutboundMainDetour)
+	remote_dns_fallback, err := getDNSServerOptions(DNSRemoteTagFallback, fallbackAddr, "", opt.mainDetour())
 	if err != nil {
 		return err
 	}
-	remote_no_warp_dns, err := getDNSServerOptions(DNSRemoteNoWarpTag, opt.RemoteDnsAddress, DNSDirectTag, OutboundWARPConfigDetour)
+	remote_no_warp_dns, err := getDNSServerOptions(DNSRemoteNoWarpTag, remoteAddr, DNSDirectTag, OutboundWARPConfigDetour)
 	if err != nil {
 		return err
 	}
 
 	direct_detour := OutboundDirectFragmentTag
-	if strings.HasPrefix(opt.DirectDnsAddress, "udp://") || !strings.Contains(opt.DirectDnsAddress, "://") {
+	directAddr := getDnsAddress(opt.DirectDnsAddress)
+	if strings.HasPrefix(directAddr, "udp://") || directAddr == C.DNSTypeLocal {
 		direct_detour = ""
 	}
 
-	direct_dns, err := getDNSServerOptions(DNSDirectTag, opt.DirectDnsAddress, DNSLocalTag, direct_detour)
+	direct_dns, err := getDNSServerOptions(DNSDirectTag, directAddr, DNSLocalTag, direct_detour)
 	if err != nil {
 		return err
 	}
@@ -165,7 +171,7 @@ func setDns(options *option.Options, opt *HiddifyOptions, staticIps *map[string]
 	// through a blocked proxy a UDP query only times out, while TCP fails at once, so every TCP
 	// server goes first, then UDP, then TLS
 	remoteGroup, remoteMembers, err := getDNSGroupOptions(DNSMultiRemoteTag, *remote_dns, remoteAddr, remoteResolver, true, func(string) string {
-		return OutboundMainDetour
+		return opt.mainDetour()
 	})
 	if err != nil {
 		return err
@@ -182,7 +188,38 @@ func setDns(options *option.Options, opt *HiddifyOptions, staticIps *map[string]
 	// RethinkDNS, given by name, is looked up the way it goes: through the profile, by Google's DoH
 	// at its address.
 	viaProfileResolver := DNSRemoteViaProfileTag + "-google"
-	for _, fallback := range remoteViaProfileServers {
+	viaProfileServers := remoteViaProfileServers
+	if opt.RemoteDnsOnly {
+		// The user wants no answer from any other server: not from another transport of theirs
+		// either, which may be another service (NextDNS over TLS at the DoH host has no profile id,
+		// hiddify-app#3058). The group stays, with the one server: the rules name it.
+		remoteGroup.Options.(*option.GroupDNSServerOptions).Servers = []string{DNSRemoteTag}
+		remoteMembers = nil
+		viaProfileServers = nil
+	}
+	// The name of the extra security hop itself can not be looked up through that hop. It is asked of the
+	// user's server as well, through the profile alone (see extraSecurityHopRule).
+	var hopServers []option.DNSServerOptions
+	if resolvesHopByItself(opt) {
+		hopResolver := ""
+		if host, _ := getHostnameIfNotIP(remoteAddr); host != "" && remoteAddr != C.DNSTypeLocal {
+			hopResolver = viaProfileResolver
+		}
+		server, err := getDNSServerOptions(DNSHopTag, remoteAddr, hopResolver, OutboundSelectTag)
+		if err != nil {
+			return err
+		}
+		hopServers = append(hopServers, *server)
+		if hopResolver != "" {
+			// that server's own name, and nothing else
+			google, err := getDNSServerOptions(viaProfileResolver, remoteViaProfileServers[0].address, "", OutboundSelectTag)
+			if err != nil {
+				return err
+			}
+			hopServers = append(hopServers, *google)
+		}
+	}
+	for _, fallback := range viaProfileServers {
 		server, err := getDNSServerOptions(DNSRemoteViaProfileTag+"-"+fallback.name, fallback.address, viaProfileResolver, OutboundSelectTag)
 		if err != nil {
 			return err
@@ -191,7 +228,12 @@ func setDns(options *option.Options, opt *HiddifyOptions, staticIps *map[string]
 		group := remoteGroup.Options.(*option.GroupDNSServerOptions)
 		group.Servers = append(group.Servers, server.Tag)
 	}
-	directGroup, directMembers, err := getDNSGroupOptions(DNSMultiDirectTag, *direct_dns, opt.DirectDnsAddress, DNSLocalTag, false, func(address string) string {
+	// not behind extra security: the DoH servers go past the hop, so they stay the last ones there
+	if hasDNSTunnel(options) && opt.mainDetour() == OutboundSelectTag {
+		group := remoteGroup.Options.(*option.GroupDNSServerOptions)
+		group.Servers = dnsTunnelOrder(group.Servers, remoteAddr)
+	}
+	directGroup, directMembers, err := getDNSGroupOptions(DNSMultiDirectTag, *direct_dns, directAddr, DNSLocalTag, false, func(address string) string {
 		if strings.HasPrefix(address, "udp://") {
 			return ""
 		}
@@ -199,6 +241,35 @@ func setDns(options *option.Options, opt *HiddifyOptions, staticIps *map[string]
 	})
 	if err != nil {
 		return err
+	}
+	directServers := directGroup.Options.(*option.GroupDNSServerOptions).Servers
+	if asksSystemDNSLast(opt, C.IsLinux && !C.IsAndroid) {
+		group := directGroup.Options.(*option.GroupDNSServerOptions)
+		group.Servers = append(slices.Clone(directServers), DNSLocalTag)
+		// never ahead of the others because it answered once, and its answers, which can be forged (a
+		// filter, a hotel's login page), go by themselves: the cache keeps the others' for the whole run
+		group.LastResort = []string{DNSLocalTag}
+		group.LastResortTTL = badoption.Duration(systemDNSAnswerTTL)
+	}
+	// A test of a proxy that is an IP tunnel (OpenVPN, WireGuard, ...) looks the test host up here,
+	// not at the proxy's exit. By the direct servers alone, a network that blocks them failed the
+	// test of a tunnel that worked (hiddify-app#3060). All are asked at once, as a test has only
+	// seconds: the direct ones, which need no proxy, and the remote ones, through the main proxy and
+	// through the profile alone, past an extra security hop that is not up.
+	// The system resolver is left out: asked at once with the others, a forged answer of the network
+	// would come first.
+	testTags := append(slices.Clone(directServers), DNSRemoteTag)
+	if !opt.RemoteDnsOnly { // there is no such server then
+		testTags = append(testTags, viaProfileResolver)
+	}
+	testGroup := option.DNSServerOptions{
+		Tag:  DNSTestTag,
+		Type: C.DNSTypeGroup,
+		Options: &option.GroupDNSServerOptions{
+			Servers:      testTags,
+			Mode:         C.DNSGroupModeParallel,
+			IgnoreRanges: dnsGroupIgnoreRanges,
+		},
 	}
 	// block_dns, err := getDNSServerOptions(DNSBlockTag, "rcode://name_error", "", "")
 	// if err != nil {
@@ -233,6 +304,7 @@ func setDns(options *option.Options, opt *HiddifyOptions, staticIps *map[string]
 				*remote_no_warp_dns,
 				*remoteGroup,
 				*directGroup,
+				testGroup,
 				// *multi_dns_direct,
 				// *multi_dns_remote,
 				// *block_dns,
@@ -254,6 +326,7 @@ func setDns(options *option.Options, opt *HiddifyOptions, staticIps *map[string]
 	}
 	dnsOptions.Servers = append(dnsOptions.Servers, remoteMembers...)
 	dnsOptions.Servers = append(dnsOptions.Servers, directMembers...)
+	dnsOptions.Servers = append(dnsOptions.Servers, hopServers...)
 	if tag := tailnetTag(options.Endpoints); tag != "" {
 		dnsOptions.Servers = append(dnsOptions.Servers, tailnetDNSServer(tag))
 	}
@@ -272,6 +345,92 @@ func setDns(options *option.Options, opt *HiddifyOptions, staticIps *map[string]
 	// options.DNS.StaticIPs["api.ip.sb"] = []string{"www.speedtest.net", "cloudflare.com"}
 	return nil
 }
+
+// systemDNSAnswerTTL is after how long an answer of the system resolver is asked for again, when the direct
+// group had to ask it. It is used meanwhile: while the other servers are blocked, their silence costs the
+// connections nothing.
+const systemDNSAnswerTTL = 5 * time.Minute
+
+// asksSystemDNSLast says whether the direct DNS group ends with the system resolver. The names of the
+// proxies' servers are looked up by that group alone, so on a network that blocks both the user's
+// direct server and the public fallback no proxy connected, while the network's own DNS worked
+// (hiddify-app#3081). It is the last one asked: the network may forge its answers.
+//
+// Not on desktop Linux with a TUN: there resolv.conf names systemd-resolved, which sends the query
+// back into our own TUN. The answer is a fake IP, which the core would keep as the proxy's address.
+// (Ignoring the fake ranges in the group is no way out: a router that runs a proxy with fake IPs of
+// its own answers from the same range, and there they work.) Android asks the network under the VPN,
+// Windows and macOS the physical interface's servers.
+func asksSystemDNSLast(opt *HiddifyOptions, desktopLinux bool) bool {
+	if getDnsAddress(opt.DirectDnsAddress) == C.DNSTypeLocal {
+		return false // it is the first one already
+	}
+	return !(desktopLinux && opt.EnableTun)
+}
+
+// resolvesHopByItself says whether the name of the extra security hop needs a server of its own. With
+// remote-dns-only the remote group has none that goes past the hop: when the profile's proxy is an IP
+// tunnel (WireGuard, OpenVPN, ...), which looks names up here, the hop waited for itself for good.
+func resolvesHopByItself(opt *HiddifyOptions) bool {
+	return opt.RemoteDnsOnly && opt.ChainStatus == ChainStatusExtraSecurity
+}
+
+// extraSecurityHopRule has the names of the hop's servers looked up past the hop.
+func extraSecurityHopRule(options *option.Options, hopt *HiddifyOptions) (option.DefaultDNSRule, bool) {
+	if !resolvesHopByItself(hopt) {
+		return option.DefaultDNSRule{}, false
+	}
+	var names []string
+	add := func(server string) {
+		host, _ := getHostnameIfNotIP(server)
+		if host = strings.ToLower(host); host != "" && !slices.Contains(names, host) {
+			names = append(names, host)
+		}
+	}
+	addServer := func(tag string, options any) {
+		if !IsChainExtraSecurityTag(tag) {
+			return
+		}
+		switch options := options.(type) {
+		case *option.WARPEndpointOptions:
+			add(options.Server)
+		case *option.WireGuardEndpointOptions:
+			for _, peer := range options.Peers {
+				add(peer.Address)
+			}
+		case *option.OpenVPNClientEndpointOptions:
+			add(options.Server)
+			for _, server := range options.Servers {
+				add(server.Server)
+			}
+		case option.ServerOptionsWrapper:
+			add(options.TakeServerOptions().Server)
+		}
+	}
+	for _, outbound := range options.Outbounds {
+		addServer(outbound.Tag, outbound.Options)
+	}
+	for _, endpoint := range options.Endpoints {
+		addServer(endpoint.Tag, endpoint.Options)
+	}
+	if len(names) == 0 {
+		return option.DefaultDNSRule{}, false
+	}
+	sort.Strings(names) // the same settings must build the same config
+	return option.DefaultDNSRule{
+		RawDefaultDNSRule: option.RawDefaultDNSRule{Domain: names},
+		DNSRuleAction: option.DNSRuleAction{
+			Action: C.RuleActionTypeRoute,
+			RouteOptions: option.DNSRouteActionOptions{
+				Server: DNSHopTag,
+				AbstractDNSRouteActionOptions: option.AbstractDNSRouteActionOptions{
+					Strategy: dnsStrategy(hopt.RemoteDnsDomainStrategy, hopt.IPv6Mode),
+				},
+			},
+		},
+	}, true
+}
+
 func getAllOutboundsOptions(options *option.Options) []any {
 	outbounds := []any{}
 	for _, o := range options.Outbounds {
@@ -396,7 +555,7 @@ func addForceDirect(options *option.Options, hopt *HiddifyOptions) ([]option.Def
 				DNSRuleAction: option.DNSRuleAction{
 					Action: C.RuleActionTypeRoute,
 					RouteOptions: option.DNSRouteActionOptions{
-						Server: DNSMultiDirectTag,
+						Server: DNSTestTag,
 						AbstractDNSRouteActionOptions: option.AbstractDNSRouteActionOptions{
 							Strategy:       dnsStrategy(hopt.DirectDnsDomainStrategy, hopt.IPv6Mode),
 							RewriteTTL:     &DEFAULT_DNS_TTL,
@@ -436,6 +595,9 @@ func addForceDirect(options *option.Options, hopt *HiddifyOptions) ([]option.Def
 		// 		},
 		// 	},
 		// )
+	}
+	if rule, needed := extraSecurityHopRule(options, hopt); needed {
+		forceDirectRules = append(forceDirectRules, rule)
 	}
 	return forceDirectRules, nil
 
@@ -509,6 +671,61 @@ func tcpFirstOrder(addresses []string) []string {
 	return out
 }
 
+// hasDNSTunnel says whether a proxy of the profile is a DNS tunnel (Soar, DNSTT, MasterDNS), or dials
+// through one, which is an outbound of the config then.
+func hasDNSTunnel(options *option.Options) bool {
+	return slices.ContainsFunc(options.Outbounds, func(outbound option.Outbound) bool {
+		return C.IsDNSTunnel(outbound.Type)
+	})
+}
+
+// dnsTunnelOrder puts the DoH servers of the remote group right behind its first server, which is the
+// user's own, or its TCP twin when that is a UDP one. A DNS tunnel carries a few kilobytes a second, and
+// a Soar server reaches no port but 80 and 443 unless it was told to: the servers on 53 and 853 between
+// the user's and the first DoH were asked in vain, and what they took of the tunnel left nothing to the
+// DoH (hiddify-app#3136). DoH goes through every proxy that opens web sites, so the profile's other
+// proxies lose nothing.
+//
+// Of the DoH servers, the one at the host the user chose for plain DNS comes first, and the one given
+// by name, one more lookup, after those given by address.
+func dnsTunnelOrder(servers []string, remoteAddr string) []string {
+	host := func(address string) string {
+		u, err := url.Parse(address)
+		if err != nil {
+			return ""
+		}
+		return u.Hostname()
+	}
+	rank := func(address string) int {
+		_, notAddress := netip.ParseAddr(host(address))
+		switch {
+		case host(address) == host(remoteAddr) && strings.HasPrefix(remoteAddr, "https://"):
+			return 3 // the user's own server, asked already
+		case host(address) == host(remoteAddr):
+			return 0
+		case notAddress == nil:
+			return 1
+		}
+		return 2
+	}
+	doh := slices.Clone(remoteViaProfileServers)
+	slices.SortStableFunc(doh, func(a, b struct{ name, address string }) int {
+		return rank(a.address) - rank(b.address)
+	})
+	order := servers[:1:1]
+	for _, server := range doh {
+		if tag := DNSRemoteViaProfileTag + "-" + server.name; slices.Contains(servers, tag) {
+			order = append(order, tag)
+		}
+	}
+	for _, server := range servers {
+		if !slices.Contains(order, server) {
+			order = append(order, server)
+		}
+	}
+	return order
+}
+
 // getDNSGroupOptions builds a sequential DNS group: the already built selected server and a member
 // per remaining address of dnsGroupAddresses, in that order, or with every TCP server first, then
 // UDP, then TLS, when [tcpFirst].
@@ -562,7 +779,7 @@ func getDNSServerOptions(tag string, dnsurl string, domain_resolver string, deto
 	remoteOptions := option.RemoteDNSServerOptions{
 		RawLocalDNSServerOptions: option.RawLocalDNSServerOptions{
 			DialerOptions: option.DialerOptions{
-				Detour: dialDetour(detour),
+				Detour: option.OutboundReference{Tag: dialDetour(detour)},
 				AbstractDialerOptions: option.AbstractDialerOptions{
 					DomainResolver: &option.DomainResolveOptions{
 						Server:   domain_resolver,

@@ -45,8 +45,17 @@
   
 - [v2/hcore/hcore.proto](#v2_hcore_hcore-proto)
     - [AdminNeededProxy](#hcore-AdminNeededProxy)
+    - [AnswerAuthChallengeRequest](#hcore-AnswerAuthChallengeRequest)
+    - [AnswerAuthChallengeRequest.ValuesEntry](#hcore-AnswerAuthChallengeRequest-ValuesEntry)
     - [AppControlRequest](#hcore-AppControlRequest)
     - [AppControlResponse](#hcore-AppControlResponse)
+    - [AuthBrowser](#hcore-AuthBrowser)
+    - [AuthBrowserResult](#hcore-AuthBrowserResult)
+    - [AuthBrowserResult.CookiesEntry](#hcore-AuthBrowserResult-CookiesEntry)
+    - [AuthBrowserResult.HeadersEntry](#hcore-AuthBrowserResult-HeadersEntry)
+    - [AuthChallenge](#hcore-AuthChallenge)
+    - [AuthChoice](#hcore-AuthChoice)
+    - [AuthField](#hcore-AuthField)
     - [ChangeHiddifySettingsRequest](#hcore-ChangeHiddifySettingsRequest)
     - [CloseConnectionRequest](#hcore-CloseConnectionRequest)
     - [CloseRequest](#hcore-CloseRequest)
@@ -77,6 +86,7 @@
     - [ExportDiagnosticsResponse](#hcore-ExportDiagnosticsResponse)
     - [FetchUrlRequest](#hcore-FetchUrlRequest)
     - [FetchUrlResponse](#hcore-FetchUrlResponse)
+    - [FieldError](#hcore-FieldError)
     - [FilternetReportEvent](#hcore-FilternetReportEvent)
     - [FilternetReportRequest](#hcore-FilternetReportRequest)
     - [GenerateConfigRequest](#hcore-GenerateConfigRequest)
@@ -111,11 +121,17 @@
     - [ServiceCheckStep](#hcore-ServiceCheckStep)
     - [SetSystemProxyEnabledRequest](#hcore-SetSystemProxyEnabledRequest)
     - [SetupRequest](#hcore-SetupRequest)
+    - [SignInProxyInfo](#hcore-SignInProxyInfo)
+    - [SignInProxyRequest](#hcore-SignInProxyRequest)
+    - [SkippedLink](#hcore-SkippedLink)
     - [SpeedTestRequest](#hcore-SpeedTestRequest)
     - [StartRequest](#hcore-StartRequest)
     - [StopRequest](#hcore-StopRequest)
     - [SystemInfo](#hcore-SystemInfo)
     - [SystemProxyStatus](#hcore-SystemProxyStatus)
+    - [TagInProfileRequest](#hcore-TagInProfileRequest)
+    - [TagInProfileResponse](#hcore-TagInProfileResponse)
+    - [TransferCheck](#hcore-TransferCheck)
     - [UrlTestRequest](#hcore-UrlTestRequest)
     - [WarpAccount](#hcore-WarpAccount)
     - [WarpGenerationResponse](#hcore-WarpGenerationResponse)
@@ -146,6 +162,7 @@
     - [AdminBgResponse](#adminbgservice-AdminBgResponse)
     - [AdminBgStartRequest](#adminbgservice-AdminBgStartRequest)
     - [AdminBgStartRequest.ResourcesEntry](#adminbgservice-AdminBgStartRequest-ResourcesEntry)
+    - [AdminBgStopRequest](#adminbgservice-AdminBgStopRequest)
   
 - [v2/hcore/adminbgservice/admin_bg_service.proto](#v2_hcore_adminbgservice_admin_bg_service-proto)
     - [HiddifyAdminBG](#adminbgservice-HiddifyAdminBG)
@@ -473,7 +490,8 @@ SubscriptionInfo defines subscription-related information.
 | domain_suffixes | [string](#string) | repeated |  |
 | domain_keywords | [string](#string) | repeated |  |
 | domain_regexes | [string](#string) | repeated |  |
-| proxy_filter | [string](#string) |  | With the proxy outbound: a regular expression (RE2, case-insensitive) on the names of the profile&#39;s proxies, e.g. &#34;🇩🇪|germany&#34;. The rule&#39;s traffic goes to a group of the proxies whose name matches it: a selector beside the main one, shown with the filter as its name (its tag ends in &#34;§rule-N§&#34;), with its own auto and balance groups, where the user picks as in the main one. Rules with the same filter share it. Empty, matching no proxy, not a valid expression, or the extra security chain: the main proxy. A filter that matches most proxies (&#34;.&#34;) makes keep top keep the group&#39;s fastest too, so it keeps more. The rule&#39;s domains are resolved by the remote DNS, through the main proxy, as for any proxy rule. |
+| proxy_filter | [string](#string) |  | With the proxy outbound: a regular expression (RE2, case-insensitive) on the names of the profile&#39;s proxies, e.g. &#34;🇩🇪|germany&#34;. The rule&#39;s traffic goes to a group of the proxies whose name matches it: a selector beside the main one, shown with the filter as its name (its tag ends in &#34;§rule-N§&#34;), with its own auto and balance groups, where the user picks as in the main one. Rules with the same filter share it. Empty uses the main proxy. An invalid expression, no match or the extra security chain also uses the main proxy, unless strict-proxy-filter is on or proxy_dns is set: then the rule blocks its traffic, and its DNS rule, if it has one, returns REFUSED. A filter that matches most proxies (&#34;.&#34;) makes keep top keep the group&#39;s fastest too, so it keeps more. Without proxy_dns the rule&#39;s domains are resolved by the remote DNS, through the main proxy, as for any proxy rule. |
+| proxy_dns | [string](#string) |  | An IP-based DNS server reached only through the filtered proxy, for example https://192.0.2.1:7443/dns-query. Requires a domain condition and fake DNS off. Network, protocol, port, IP, rule-set, process and package conditions are not supported. A setting that does not fit this is an error, and the core does not start. If the filter cannot be applied, block this rule and refuse its DNS queries. |
 
 
 
@@ -741,6 +759,40 @@ and cache it locally. Mirrors proxy.php?url=&lt;hex&gt;.
 
 
 
+<a name="hcore-AnswerAuthChallengeRequest"></a>
+
+### AnswerAuthChallengeRequest
+
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| tag | [string](#string) |  | the proxy |
+| id | [string](#string) |  | AuthChallenge.id |
+| values | [AnswerAuthChallengeRequest.ValuesEntry](#hcore-AnswerAuthChallengeRequest-ValuesEntry) | repeated | for each field, by its key |
+| browser | [AuthBrowserResult](#hcore-AuthBrowserResult) | optional | instead of values, for AuthChallenge.browser |
+
+
+
+
+
+
+<a name="hcore-AnswerAuthChallengeRequest-ValuesEntry"></a>
+
+### AnswerAuthChallengeRequest.ValuesEntry
+
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| key | [string](#string) |  |  |
+| value | [string](#string) |  |  |
+
+
+
+
+
+
 <a name="hcore-AppControlRequest"></a>
 
 ### AppControlRequest
@@ -769,6 +821,136 @@ The app&#39;s answer to an AppControlRequest.
 | id | [string](#string) |  | the request&#39;s id |
 | ok | [bool](#bool) |  |  |
 | message | [string](#string) |  | what to print, for a person |
+
+
+
+
+
+
+<a name="hcore-AuthBrowser"></a>
+
+### AuthBrowser
+AuthBrowser is a web page the user signs in on, for a server with single sign-on (SAML). The app opens it
+in a browser of its own, through SignInProxy, and answers with an AuthBrowserResult once the page reached
+what the server waits for: one of callback_prefixes, cookies or headers is set.
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| url | [string](#string) |  |  |
+| callback_prefixes | [string](#string) | repeated | the page goes to an address that starts with one of these, which is final_url of the answer; nothing listens there |
+| final_url | [string](#string) |  | with cookies: the page they are read on; empty: whichever page has all of them |
+| cookies | [string](#string) | repeated | the names of the cookies to answer with, of final_url or else of url |
+| early_cookies | [string](#string) | repeated | one of these, wherever the page is, is the whole answer: the sign-in failed |
+| headers | [string](#string) | repeated | the response headers of a page to answer with, all of these |
+| alternative_headers | [string](#string) | repeated | and at least one of these |
+
+
+
+
+
+
+<a name="hcore-AuthBrowserResult"></a>
+
+### AuthBrowserResult
+
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| final_url | [string](#string) |  | where the page ended: AuthBrowser.final_url, or the address of the callback; empty for headers and for an early cookie |
+| cookies | [AuthBrowserResult.CookiesEntry](#hcore-AuthBrowserResult-CookiesEntry) | repeated |  |
+| headers | [AuthBrowserResult.HeadersEntry](#hcore-AuthBrowserResult-HeadersEntry) | repeated |  |
+
+
+
+
+
+
+<a name="hcore-AuthBrowserResult-CookiesEntry"></a>
+
+### AuthBrowserResult.CookiesEntry
+
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| key | [string](#string) |  |  |
+| value | [string](#string) |  |  |
+
+
+
+
+
+
+<a name="hcore-AuthBrowserResult-HeadersEntry"></a>
+
+### AuthBrowserResult.HeadersEntry
+
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| key | [string](#string) |  |  |
+| value | [string](#string) |  |  |
+
+
+
+
+
+
+<a name="hcore-AuthChallenge"></a>
+
+### AuthChallenge
+AuthChallenge is a form a VPN server (OpenConnect, OpenVPN) shows during the login, such as one for
+a one-time code. Its login stays open until it is answered or the server gives up. When error also
+says &#34;authentication failed&#34; without &#34;dynamic challenge required&#34;, what it refused is the profile&#39;s
+user name and password: those are corrected in the profile instead.
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| id | [string](#string) |  | of this form; the next one, after a wrong code too, has another |
+| message | [string](#string) |  | the server&#39;s text; may be empty |
+| error | [string](#string) |  | why it refused the answer before; empty for the first |
+| fields | [AuthField](#hcore-AuthField) | repeated | none: the server only wants the user to go on |
+| browser | [AuthBrowser](#hcore-AuthBrowser) | optional | the user signs in on a web page instead (SSO); there are no fields then |
+
+
+
+
+
+
+<a name="hcore-AuthChoice"></a>
+
+### AuthChoice
+
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| value | [string](#string) |  |  |
+| label | [string](#string) |  | empty: show value |
+
+
+
+
+
+
+<a name="hcore-AuthField"></a>
+
+### AuthField
+
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| key | [string](#string) |  | of its value in AnswerAuthChallengeRequest.values |
+| name | [string](#string) |  | the server&#39;s name of it |
+| label | [string](#string) |  | the server&#39;s label; may be empty |
+| kind | [string](#string) |  | text, password or select |
+| value | [string](#string) |  | filled in already, or selected |
+| options | [AuthChoice](#hcore-AuthChoice) | repeated | of a select |
 
 
 
@@ -1064,7 +1246,7 @@ The progress of a download; the last one has done set.
 | Field | Type | Label | Description |
 | ----- | ---- | ----- | ----------- |
 | url | [string](#string) |  | http or https |
-| path | [string](#string) |  | Where the file is written, its folder made if needed; a file there is replaced once the whole new one came. What came of a download that broke is kept in path + ".part" and continued. |
+| path | [string](#string) |  | Where the file is written, its folder made if needed; a file there is replaced once the whole new one came. What came of a download that broke is kept in path &#43; &#34;.part&#34; and continued. |
 | user_agent | [string](#string) |  |  |
 | github_proxy | [string](#string) |  | as in FetchUrlRequest |
 | proxy | [string](#string) |  | as in FetchUrlRequest |
@@ -1284,6 +1466,7 @@ The progress of a download; the last one has done set.
 | github_proxy | [string](#string) |  | A GitHub proxy (a mirror that takes the whole GitHub URL after its own address, https://mirror.example/https://raw.githubusercontent.com/...); empty for none. The last way for a URL on GitHub, see FetchUrl. |
 | proxy | [string](#string) |  | The running connection&#39;s local SOCKS5 port, socks5://user:password@127.0.0.1:port (the user info only when the port asks for it); empty when not connected. The first way when given: the download goes where the user&#39;s other apps go, and the name is looked up by the connection, not by this device. Proxy and system proxy mode; in VPN mode, vpn instead. |
 | vpn | [bool](#bool) |  | The running connection is a VPN of this device; false when not connected. The first way then goes through it without a local port: through its engine when that runs in this process (Android, which leaves the app out of its own VPN), else directly, the VPN carrying the connection, with the name looked up by a DNS query sent into the VPN (the connection&#39;s DNS, not the device&#39;s). |
+| other_user_agents | [string](#string) | repeated | For a subscription: other clients to ask as when the answer to user_agent has fewer than 3 usable proxies, none, or is refused (4xx, but 401, 407 and 429). The answer with the most usable proxies is returned, that of user_agent on a tie. Empty to ask as user_agent only. |
 
 
 
@@ -1304,6 +1487,22 @@ The progress of a download; the last one has done set.
 | error | [FetchUrlError](#hcore-FetchUrlError) |  |  |
 | error_detail | [string](#string) |  | the error in technical words, without the URL (it carries the user&#39;s token) |
 | via | [string](#string) |  | How the body came: &#34;direct&#34;, &#34;fragment&#34; (directly, with the TLS ClientHello fragmented), &#34;jsdelivr&#34; or &#34;github-proxy&#34;; empty on an error. After more than one way, the error is that of the direct download and error_detail tells every way tried. |
+
+
+
+
+
+
+<a name="hcore-FieldError"></a>
+
+### FieldError
+FieldError is a field of a proxy&#39;s link that could not be read and is not used.
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| name | [string](#string) |  | as the link has it: fm, dialMode, extra, fm quicParams.congestion, ... |
+| reason | [string](#string) |  | why, in English, without its value |
 
 
 
@@ -1599,6 +1798,7 @@ One server a check tried.
 | Is_expand | [bool](#bool) |  |  |
 | items | [OutboundInfo](#hcore-OutboundInfo) | repeated |  |
 | keep_top_picking | [bool](#bool) |  | keep top still goes through the proxies: which of them stay in use is not settled |
+| in_use | [string](#string) | repeated | full list only (OutboundsInfo): the tags of the members that carry its connections now: one, or the few a balancer spreads them over; empty when it chooses among all its members for each connection |
 
 
 
@@ -1615,6 +1815,7 @@ One server a check tried.
 | ----- | ---- | ----- | ----------- |
 | items | [OutboundGroup](#hcore-OutboundGroup) | repeated |  |
 | chain_hop | [OutboundInfo](#hcore-OutboundInfo) | optional | main list only: the extra security / unblocker hop the traffic goes through now |
+| detours | [OutboundInfo](#hcore-OutboundInfo) | repeated | main list only: the proxies that items and chain_hop go through (their detours) and that are not among them: one may wait for the user too |
 
 
 
@@ -1663,6 +1864,9 @@ One server a check tried.
 | server_ipinfo | [IpInfo](#hcore-IpInfo) | optional | where its server is, the address it connects to: its entry; ipinfo is its exit. Unset until looked up, and for a group or a proxy without a single server |
 | upload_queued | [bool](#bool) |  | an upload test of it waits for its turn: for a free slot (a few run at once) or for its download test to end; upload_testing once it runs |
 | download_queued | [bool](#bool) |  | a download test of it waits for its turn, as upload_queued |
+| auth_challenge | [AuthChallenge](#hcore-AuthChallenge) | optional | its VPN server waits for more than the user name and password: the app asks the user and answers with AnswerAuthChallenge |
+| transfer_check | [TransferCheck](#hcore-TransferCheck) | optional | what the automatic transfer check (setting transfer-check, or the goal speed) last told of it, in this run; unset when it was not checked, which is so for all but the fastest few, and for a group |
+| field_errors | [FieldError](#hcore-FieldError) | repeated | the fields of its link that could not be read: it runs without them; told also while it works |
 
 
 
@@ -1706,6 +1910,7 @@ One server a check tried.
 | need_password | [bool](#bool) |  | the content is locked (an encodify password, or a wrong decryption password for unlock) |
 | skipped_links | [int32](#int32) |  | how many links of the content could not be read and are not in the config, and why the first of them; the reason holds no part of the link |
 | skipped_reason | [string](#string) |  |  |
+| skipped | [SkippedLink](#hcore-SkippedLink) | repeated | each of those links; the first 200 when there are more |
 
 
 
@@ -1757,6 +1962,9 @@ Where a connection to a domain or an address would go, without opening it.
 | port | [uint32](#uint32) |  | the destination port when the target has none; 443 when 0 |
 | network | [string](#string) |  | tcp or udp; tcp when empty |
 | process | [string](#string) |  | the program the connection comes from, for the rules by app: a process name or path (chrome, chrome.exe, /usr/bin/firefox) or an Android package name (com.android.chrome); none when empty |
+| address | [string](#string) |  | the IP address the program connects to: with a domain target it is used instead of asking DNS, with an empty target it is what is tested; none when empty |
+| config_path | [string](#string) |  | while the core is not running, the route is tested on the config of this profile, as a start would build it, with nothing opened and no DNS asked; without it, such a test fails |
+| hiddify_settings_json | [string](#string) |  | with config_path: the settings to build it with, as ChangeHiddifySettings takes them; they are not kept. The current ones when empty |
 
 
 
@@ -1784,6 +1992,8 @@ Where a connection to a domain or an address would go, without opening it.
 | outbound | [string](#string) |  | the outbound the route chose; empty for a reject or a DNS hijack |
 | chain | [string](#string) | repeated | the outbound, then what each group in it selects now |
 | error | [string](#string) |  | why such a connection would fail (rejected, no such outbound), or why the test could not run |
+| offline | [bool](#bool) |  | tested on the config of config_path, with the core not running: DNS was not asked, so a domain with no address given meets no rule by IP address |
+| missing_rule_sets | [string](#string) | repeated | offline: the rule sets the route rules use that could not be downloaded; they matched nothing |
 
 
 
@@ -1900,7 +2110,7 @@ that go by the address&#39;s country (Gemini, Antigravity) take it from here.
 
 | Field | Type | Label | Description |
 | ----- | ---- | ----- | ----------- |
-| id | [string](#string) |  | chatgpt, claude, gemini, grok, copilot, antigravity, notebooklm, qwen, meta_ai, netflix, youtube_premium, youtube_music, spotify, prime_video, tiktok, google_search, wikipedia_editing, steam, playstation, ip_type |
+| id | [string](#string) |  | chatgpt, claude, gemini, grok, copilot, antigravity, notebooklm, qwen, meta_ai, perplexity, netflix, youtube_premium, youtube_music, spotify, prime_video, tiktok, discord, telegram, linkedin, google_search, wikipedia_editing, steam, playstation, aws, ip_type |
 | category | [ServiceCategory](#hcore-ServiceCategory) |  |  |
 | status | [ServiceStatus](#hcore-ServiceStatus) |  |  |
 | region | [string](#string) |  | the country the service places the proxy in, ISO 3166 alpha-2 upper case; empty when unknown |
@@ -1932,6 +2142,7 @@ One request a service check made through the proxy, and what came back.
 | server | [string](#string) |  | the Server header: cloudflare, a CDN, the service&#39;s own |
 | found | [string](#string) | repeated | the text in the answer the verdict rests on |
 | excerpt | [string](#string) |  | the start of a short text or JSON answer |
+| method | [string](#string) |  | GET or POST; empty from an older core, which only showed GET |
 
 
 
@@ -1978,6 +2189,54 @@ Define the message equivalent of SetupParameters
 
 
 
+<a name="hcore-SignInProxyInfo"></a>
+
+### SignInProxyInfo
+
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| port | [int32](#int32) |  | of the HTTP proxy, on 127.0.0.1 |
+
+
+
+
+
+
+<a name="hcore-SignInProxyRequest"></a>
+
+### SignInProxyRequest
+
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| tag | [string](#string) |  | the proxy |
+| id | [string](#string) |  | AuthChallenge.id |
+
+
+
+
+
+
+<a name="hcore-SkippedLink"></a>
+
+### SkippedLink
+A link that could not be read. It holds no part of the link but its name.
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| number | [int32](#int32) |  | its place among the configs of the content, from 1; comments and blank lines are not counted; 0 when it is not known (an Xray outbound, a Clash relay group) |
+| reason | [string](#string) |  |  |
+| name | [string](#string) |  | the name the link has, for the user and not for a log; empty when it has none |
+
+
+
+
+
+
 <a name="hcore-SpeedTestRequest"></a>
 
 ### SpeedTestRequest
@@ -1988,6 +2247,7 @@ Define the message equivalent of SetupParameters
 | ----- | ---- | ----- | ----------- |
 | tag | [string](#string) |  | a proxy, or a group: each of its proxies; none: the proxy the selection uses |
 | size | [int64](#int64) |  | bytes to move through each; 1 MB when 0, at most 50 MB |
+| parallel | [int32](#int32) |  | how many proxies to measure at once; 1 when 0, at most 10. More end sooner, but share the link, so each shows less than it can |
 
 
 
@@ -2060,6 +2320,56 @@ Define the message equivalent of SetupParameters
 | ----- | ---- | ----- | ----------- |
 | available | [bool](#bool) |  |  |
 | enabled | [bool](#bool) |  |  |
+
+
+
+
+
+
+<a name="hcore-TagInProfileRequest"></a>
+
+### TagInProfileRequest
+
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| tag | [string](#string) |  | a proxy that runs, as OutboundInfo.tag |
+| config_content | [string](#string) |  | the profile as saved now; the VPN core can not read the app&#39;s folder |
+
+
+
+
+
+
+<a name="hcore-TagInProfileResponse"></a>
+
+### TagInProfileResponse
+
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| tag | [string](#string) |  | the proxy&#39;s tag in that content; empty with an error |
+| error | [string](#string) |  | why there is none, such as a proxy the profile no longer has |
+
+
+
+
+
+
+<a name="hcore-TransferCheck"></a>
+
+### TransferCheck
+TransferCheck is a result of the automatic transfer check: a small upload, download or both through
+the fastest proxies after the periodic URL tests. It is not a speed test: time_ms includes connecting.
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| passed | [bool](#bool) |  |  |
+| time_ms | [int32](#int32) |  | how long its transfers took when it passed; 0 otherwise |
+| at | [int64](#int64) |  | when it was checked, in Unix milliseconds |
 
 
 
@@ -2485,6 +2795,9 @@ Connection state of an outbound or endpoint (mirrors adapter.Status).
 | AppControl | [AppControlRequest](#hcore-AppControlRequest) | [AppControlResponse](#hcore-AppControlResponse) |  |
 | GetCoreVersion | [.hcommon.Empty](#hcommon-Empty) | [CoreVersionResponse](#hcore-CoreVersionResponse) | The version and the commit this core was built from, for the app&#39;s About page and reports. |
 | DisableEgressForwarding | [.hcommon.Empty](#hcommon-Empty) | [.hcommon.Response](#hcommon-Response) | Turns IPv4 forwarding off on the adapter EGRESS_FORWARDING_ON named, until the core stops, then tests the proxies again. It ends a mobile hotspot or a shared connection on that adapter, so the app calls it only when the user asks. Needs the administrator rights a VPN core has. A failure is a response with code FAILED, not a gRPC error. |
+| AnswerAuthChallenge | [AnswerAuthChallengeRequest](#hcore-AnswerAuthChallengeRequest) | [.hcommon.Response](#hcommon-Response) | Answers the form the VPN server of a proxy waits with (OutboundInfo.auth_challenge). The outcome comes with the outbounds info: the proxy connects, or shows the next form. A failure, such as a form the server no longer waits for, is a response with code FAILED, not a gRPC error. |
+| SignInProxy | [SignInProxyRequest](#hcore-SignInProxyRequest) | [SignInProxyInfo](#hcore-SignInProxyInfo) stream | Opens an HTTP proxy on 127.0.0.1 for the page of AuthChallenge.browser, for as long as the call is open. The page takes the way of the VPN&#39;s own login: without it, it would go into the VPN that waits for it. |
+| TagInProfile | [TagInProfileRequest](#hcore-TagInProfileRequest) | [TagInProfileResponse](#hcore-TagInProfileResponse) | Tells the tag a running proxy has in its profile as saved, to share or edit it: a proxy keeps the tag it runs with when an update of the profile renames or renumbers it. For a proxy a chain hop took from another profile, that profile&#39;s content is given. A proxy not found is a response with its error set, not a gRPC error. |
 
  
 
@@ -2559,6 +2872,21 @@ Connection state of an outbound or endpoint (mirrors adapter.Status).
 
 
 
+
+<a name="adminbgservice-AdminBgStopRequest"></a>
+
+### AdminBgStopRequest
+
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| keep_kill_switch | [bool](#bool) |  | The app stops the engine by itself (a start that failed, a service that hung), not the user: the kill switch&#39;s firewall stays. Unset is the user&#39;s stop, which removes it. |
+
+
+
+
+
  
 
  
@@ -2592,7 +2920,7 @@ Elevated background core control API (Windows/Linux OS service, macOS root daemo
 | Start | [AdminBgStartRequest](#adminbgservice-AdminBgStartRequest) | [AdminBgResponse](#adminbgservice-AdminBgResponse) |  |
 | Reload | [AdminBgStartRequest](#adminbgservice-AdminBgStartRequest) | [AdminBgResponse](#adminbgservice-AdminBgResponse) | Applies a changed configuration to the running engine without restarting it. |
 | Restart | [AdminBgStartRequest](#adminbgservice-AdminBgStartRequest) | [AdminBgResponse](#adminbgservice-AdminBgResponse) | Stops the running engine and starts it with the request: a change a reload cannot apply. |
-| Stop | [.hcommon.Empty](#hcommon-Empty) | [AdminBgResponse](#adminbgservice-AdminBgResponse) |  |
+| Stop | [AdminBgStopRequest](#adminbgservice-AdminBgStopRequest) | [AdminBgResponse](#adminbgservice-AdminBgResponse) |  |
 | Status | [.hcommon.Empty](#hcommon-Empty) | [AdminBgResponse](#adminbgservice-AdminBgResponse) |  |
 | Exit | [.hcommon.Empty](#hcommon-Empty) | [AdminBgResponse](#adminbgservice-AdminBgResponse) |  |
 | ReleaseKillSwitch | [.hcommon.Empty](#hcommon-Empty) | [AdminBgResponse](#adminbgservice-AdminBgResponse) | Removes the kill switch&#39;s firewall rule now, whether or not an engine runs: the user turned the kill switch or its firewall off while disconnected. |

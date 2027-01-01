@@ -56,7 +56,7 @@ func TestExportDiagnosticsZipsSanitizedFiles(t *testing.T) {
 	writeTestFile(t, filepath.Join(working, "crash_reports", "2026-10-30T10-00-00", "go.log"), "panic: boom at 1.2.3.4\n")
 	writeTestFile(t, filepath.Join(working, "crash_reports", "2026-10-30T10-00-00", "metadata.json"), `{"crashedAt":"2026-10-30T10:00:00Z"}`)
 	writeTestFile(t, filepath.Join(working, "data", "stderrGRPC_BACKGROUND.log"), "fatal error: x\n")
-	writeTestFile(t, filepath.Join(working, "data", "box.log"), strings.Repeat("INFO connection to vless://user@5.6.7.8:443\n", 3))
+	writeTestFile(t, filepath.Join(working, "data", "box.log"), strings.Repeat("+0330 2026-10-30 09:59:58 INFO connection to vless://user@5.6.7.8:443\n", 3))
 	writeTestFile(t, filepath.Join(working, "data", "goroutines-grpc_background.txt"), "goroutine 7 [select]:\nlast run\n")
 	keepPreviousGoroutineSnapshot(working, SetupMode_GRPC_BACKGROUND)
 	require.NoFileExists(t, filepath.Join(working, "data", "goroutines-grpc_background.txt"))
@@ -90,6 +90,7 @@ func TestExportDiagnosticsZipsSanitizedFiles(t *testing.T) {
 	}
 	require.NotContains(t, files["crash_reports/2026-10-30T10-00-00/go.log"], "1.2.3.4", "text is scrubbed")
 	require.NotContains(t, files["sensitive/logs/box.log"], "5.6.7.8")
+	require.Contains(t, files["sensitive/logs/box.log"], "+0330 2026-10-30 09:59:58 INFO", "the scrubbing leaves the time")
 	require.NotContains(t, files["sensitive/config.json"], "my.server.example")
 	require.NotContains(t, files["sensitive/config.json"], "0a1b2c3d")
 	require.Contains(t, files["sensitive/config.json"], `"vless"`)
@@ -207,6 +208,10 @@ func TestExportDiagnosticsEncryptsTheSensitivePart(t *testing.T) {
 	files = zipFiles(t, report)
 	require.Contains(t, files, "sensitive/logs/box.log")
 	require.Contains(t, string(files["README.txt"]), "NOT encrypted")
+	// STOPPED there while the background service, or the VPN extension of iOS, ran the tunnel was read as a fault
+	// (hiddify-app#3161, #3198)
+	require.Contains(t, string(files["README.txt"]), "in the VPN extension or the background service")
+	require.Contains(t, string(files["README.txt"]), "core.state is the state of that one")
 }
 
 func TestExportDiagnosticsRefusesAKeyThatIsNotAge(t *testing.T) {

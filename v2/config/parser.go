@@ -4,11 +4,14 @@ import (
 	"bytes"
 	"context"
 	_ "embed"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"slices"
+	"strconv"
+	"strings"
 
 	"github.com/hiddify/ray2sing/ray2sing"
 	"github.com/sagernet/sing-box/experimental/libbox"
@@ -52,6 +55,11 @@ func ParseConfigBytes(ctx context.Context, opt *ReadOptions, debug bool, configO
 	if err != nil {
 		return nil, err
 	}
+	// a profile without a proxy can not run: stored, it would fail only at connect, and an update
+	// without one would replace the servers the profile has
+	if len(UserProxyTags(options)) == 0 {
+		return nil, ErrNoProxies
+	}
 
 	return options.MarshalJSONContext(ctx)
 
@@ -91,13 +99,19 @@ func parseOpenedContent(ctx context.Context, content []byte, configOpt *HiddifyO
 	if options, isClash, err := parseClashContent(ctx, content, configOpt); isClash {
 		return options, err
 	}
-	if links, ok := xrayJSONShareLinks(structured); ok {
+	if links, left, ok := xrayJSONShareLinks(structured); ok {
 		fmt.Printf("Convert using xray json\n")
+		if links == "" {
+			return nil, fmt.Errorf("[XrayJsonParser] none of the outbounds could be read, the first: %s", left.FirstReason)
+		}
 		v2ray, skipped, err := ray2sing.Ray2SingboxOptionsReport(ctx, links, configOpt.UseXrayCoreWhenPossible)
 		if err != nil {
 			return nil, fmt.Errorf("[XrayJsonParser] %w", err)
 		}
-		tellSkippedLinks(ctx, skipped)
+		for i := range skipped.Links {
+			skipped.Links[i].Number = 0 // of the links made here, not of the user's outbounds
+		}
+		tellSkippedLinks(ctx, &left, skipped)
 		return patchConfigOptions(ctx, v2ray, "XrayJsonParser", configOpt)
 	}
 	if options, err := parseShareLinks(ctx, content, configOpt); err == nil {
@@ -110,6 +124,7 @@ func parseOpenedContent(ctx context.Context, content []byte, configOpt *HiddifyO
 var (
 	ErrEmptyContent = errors.New("the content is empty")
 	ErrHTMLContent  = errors.New("the content is a web page (HTML), not a subscription")
+	ErrNoProxies    = errors.New("the config has no proxy server")
 )
 
 func parseShareLinks(ctx context.Context, content []byte, configOpt *HiddifyOptions) (*option.Options, error) {
@@ -201,7 +216,9 @@ func parseSingboxContent(ctx context.Context, structured any, configOpt *Hiddify
 		jsonObj["outbounds"] = outbounds
 		jsonObj["endpoints"] = ray2sing.MoveAmneziaWireGuardFields(endpoints)
 	}
+	tagUntagged(outbounds, endpoints)
 	numberSingboxDuplicates(endpoints, outbounds)
+	renameReservedSingboxTags(jsonObj)
 
 	newContent, err := json.MarshalIndent(jsonObj, "", "  ")
 	if err != nil {
@@ -213,16 +230,18 @@ func parseSingboxContent(ctx context.Context, structured any, configOpt *Hiddify
 
 // parseClashContent reads a Clash config; isClash is false when content has no Clash proxies.
 func parseClashContent(ctx context.Context, content []byte, configOpt *HiddifyOptions) (options *option.Options, isClash bool, err error) {
-	clashObj := clash.Clash{}
-	if err := yaml.Unmarshal(content, &clashObj); err != nil || clashObj.Proxies == nil {
+	config, isClash := readClashConfig(content)
+	if !isClash {
 		return nil, false, nil
 	}
 	fmt.Printf("Convert using clash\n")
-	if len(clashObj.Proxies) == 0 {
+	if len(config.proxies) == 0 {
+		if config.skipped.Count > 0 {
+			return nil, true, fmt.Errorf("[ClashParser] none of the proxies could be read, the first: %s", config.skipped.FirstReason)
+		}
 		return nil, true, fmt.Errorf("[ClashParser] no outbounds found")
 	}
-	numberClashDuplicates(&clashObj)
-	converted, endpoints, err := convert.Clash2sing(clashObj, clash2singmodel.SINGLATEST)
+	converted, endpoints, err := convert.Clash2sing(config.clash(), clash2singmodel.SINGLATEST)
 	if err != nil {
 		return nil, true, fmt.Errorf("[ClashParser] converting clash to sing-box error: %w", err)
 	}
@@ -231,12 +250,19 @@ func parseClashContent(ctx context.Context, content []byte, configOpt *HiddifyOp
 	if err != nil {
 		return nil, true, fmt.Errorf("[ClashParser] patching clash config error: %w", err)
 	}
-	if output, err = addClashWireGuardFields(content, clashObj, output); err != nil {
+	if output, err = addClashWireGuardFields(config.proxies, output); err != nil {
 		return nil, true, fmt.Errorf("[ClashParser] %w", err)
 	}
-	if output, err = addClashV2RayFields(content, clashObj, output); err != nil {
+	if output, err = addClashV2RayFields(config.proxies, output); err != nil {
 		return nil, true, fmt.Errorf("[ClashParser] %w", err)
 	}
+	if output, err = addClashTLSFields(config.proxies, output); err != nil {
+		return nil, true, fmt.Errorf("[ClashParser] %w", err)
+	}
+	if output, err = addClashHops(config, output); err != nil {
+		return nil, true, fmt.Errorf("[ClashParser] %w", err)
+	}
+	tellSkippedLinks(ctx, &config.skipped)
 	options, err = patchConfigStr(ctx, output, "ClashParser", configOpt)
 	return options, true, err
 }
@@ -250,23 +276,26 @@ var clashAmneziaFields = map[string]bool{
 
 // addClashWireGuardFields adds what clash2singbox drops from Clash WireGuard proxies to their
 // endpoints in output: "amnezia-wg-option", converted as sing-box-lx's values (see
-// ray2sing.MoveAmneziaWireGuardFields), and the single peer's "allowed-ips" and
-// "persistent-keepalive".
-func addClashWireGuardFields(content []byte, clashObj clash.Clash, output []byte) ([]byte, error) {
-	var raw struct {
-		Proxies []map[string]any `yaml:"proxies"`
-	}
-	if err := yaml.Unmarshal(content, &raw); err != nil {
-		return output, nil
-	}
+// ray2sing.MoveAmneziaWireGuardFields), the single peer's "allowed-ips" and
+// "persistent-keepalive", and a "reserved" in base64, whose text clash2singbox takes as the bytes.
+func addClashWireGuardFields(proxies []clashProxy, output []byte) ([]byte, error) {
 	options := map[string]map[string]any{} // endpoint tag → AmneziaWG values
 	peerFields := map[string]map[string]any{}
-	for i, proxy := range raw.Proxies {
-		if i >= len(clashObj.Proxies) || proxy["type"] != "wireguard" {
+	reserved := map[string][]any{} // of each peer, nil for one that is right as it is
+	for _, item := range proxies {
+		proxy, name := item.raw, item.Name
+		if proxy["type"] != "wireguard" {
 			continue
 		}
-		name := clashObj.Proxies[i].Name
 		peerFields[name] = map[string]any{}
+		if peers, ok := proxy["peers"].([]any); ok && len(peers) > 0 {
+			for _, item := range peers {
+				peer, _ := item.(map[string]any)
+				reserved[name] = append(reserved[name], clashReserved(peer["reserved"]))
+			}
+		} else {
+			reserved[name] = []any{clashReserved(proxy["reserved"])}
+		}
 		if allowed, ok := proxy["allowed-ips"].([]any); ok && proxy["peers"] == nil {
 			peerFields[name]["allowed_ips"] = allowed
 		}
@@ -301,7 +330,13 @@ func addClashWireGuardFields(content []byte, clashObj clash.Clash, output []byte
 			for key, value := range options[tag] {
 				endpoint[key] = value
 			}
-			if peers, isList := endpoint["peers"].([]any); isList && len(peers) == 1 {
+			peers, _ := endpoint["peers"].([]any)
+			for i, item := range peers {
+				if peer, isObject := item.(map[string]any); isObject && i < len(reserved[tag]) && reserved[tag][i] != nil {
+					peer["reserved"] = reserved[tag][i]
+				}
+			}
+			if len(peers) == 1 {
 				if peer, isObject := peers[0].(map[string]any); isObject {
 					for key, value := range peerFields[tag] {
 						peer[key] = value
@@ -312,6 +347,30 @@ func addClashWireGuardFields(content []byte, clashObj clash.Clash, output []byte
 	}
 	config["endpoints"] = ray2sing.MoveAmneziaWireGuardFields(endpoints)
 	return json.Marshal(config)
+}
+
+// clashReserved is the "reserved" of a Clash WireGuard peer written as base64 text, nil for another.
+func clashReserved(value any) any {
+	text, _ := value.(string)
+	if content, err := base64.StdEncoding.DecodeString(strings.TrimSpace(text)); err == nil && len(content) == 3 {
+		return content // in base64 again, in the JSON
+	}
+	return nil
+}
+
+// tagUntagged gives a sing-box outbound or endpoint without a tag its type as one, which numberSingboxDuplicates
+// makes unique. The engine takes one without, but the groups of the app name their members.
+func tagUntagged(lists ...[]any) {
+	for _, list := range lists {
+		for _, item := range list {
+			if object, isObject := item.(map[string]any); isObject {
+				tag, isText := object["tag"].(string)
+				if kind, _ := object["type"].(string); tag == "" && (isText || object["tag"] == nil) && kind != "" {
+					object["tag"] = kind
+				}
+			}
+		}
+	}
 }
 
 // numberSingboxDuplicates numbers the repeated tags of sing-box outbounds and endpoints (see
@@ -337,16 +396,16 @@ func numberSingboxDuplicates(lists ...[]any) {
 		if names[i] != "" {
 			item["tag"] = renamed[i]
 		}
-		if detour, isText := item["detour"].(string); isText {
-			item["detour"] = duplicates.detour(i, detour)
+		if detour := referenceTag(item["detour"]); detour != "" {
+			item["detour"] = withReferenceTag(item["detour"], duplicates.detour(i, detour))
 		}
 		if list, isList := item["outbounds"].([]any); isList {
 			members := make([]string, len(list))
 			for k, member := range list {
-				members[k], _ = member.(string)
+				members[k] = referenceTag(member)
 			}
 			for k, member := range duplicates.members(i, members) {
-				list[k] = member
+				list[k] = withReferenceTag(list[k], member)
 			}
 		}
 	}
@@ -398,10 +457,17 @@ func patchConfigStr(ctx context.Context, content []byte, name string, configOpt 
 func patchConfigOptions(ctx context.Context, options *option.Options, name string, configOpt *HiddifyOptions) (*option.Options, error) {
 	// dns outbounds were removed in sing-box 1.13; drop them instead of keeping invalid placeholders
 	options.Outbounds = slices.DeleteFunc(options.Outbounds, isDNSOutbound)
+	if err := dropRepeatedProxies(ctx, options); err != nil {
+		return nil, fmt.Errorf("[%s] %w", name, err)
+	}
+	keepOutOfDevice(options)
+	if options.DNS == nil {
+		withoutProfileResolvers(options)
+	}
 	b, _ := batch.New(ctx, batch.WithConcurrencyNum[*option.Endpoint](2))
-	for _, base := range options.Endpoints {
+	for i, base := range options.Endpoints {
 		out := base
-		b.Go(base.Tag, func() (*option.Endpoint, error) {
+		b.Go(strconv.Itoa(i), func() (*option.Endpoint, error) {
 			err := patchWarp(&out, configOpt, false, nil)
 			if err != nil {
 				return nil, fmt.Errorf("[Warp] patch warp error: %w", err)
@@ -413,8 +479,8 @@ func patchConfigOptions(ctx context.Context, options *option.Options, name strin
 	if res, err := b.WaitAndGetResult(); err != nil {
 		return nil, err
 	} else {
-		for i, base := range options.Endpoints {
-			options.Endpoints[i] = *res[base.Tag].Value
+		for i := range options.Endpoints {
+			options.Endpoints[i] = *res[strconv.Itoa(i)].Value
 		}
 	}
 

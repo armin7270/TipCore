@@ -2,6 +2,7 @@ package hcore
 
 import (
 	"context"
+	"maps"
 	"slices"
 	"strings"
 	"sync"
@@ -39,6 +40,19 @@ func connectedVia(group adapter.OutboundGroup) string {
 		return ""
 	}
 	return groupNow(group)
+}
+
+// membersInUse are the members that carry a group's connections now: the one it sends them all
+// through, or the few a balancer spreads them over (Balancer.InUse). None when it chooses among all
+// its members for each connection.
+func membersInUse(group adapter.OutboundGroup) []string {
+	if b, ok := group.(*balancer.Balancer); ok {
+		return b.InUse()
+	}
+	if now := groupNow(group); now != "" {
+		return []string{now}
+	}
+	return nil
 }
 
 // unreachableDelay is the delay a failed URL test records.
@@ -172,6 +186,18 @@ func resolveActiveOutbound(box *sbox.Box, tag string, history adapter.URLTestHis
 	return tag
 }
 
+// transferCheckMessage is what the automatic transfer check last told, nil when it told nothing.
+func transferCheckMessage(history *adapter.URLTestHistory) *TransferCheck {
+	if history == nil || history.Transfer == nil {
+		return nil
+	}
+	return &TransferCheck{
+		Passed: *history.Transfer,
+		TimeMs: int32(history.TransferTime),
+		At:     history.TransferAt.UnixMilli(),
+	}
+}
+
 func (h *HiddifyInstance) GetProxyInfo(url_test_history *adapter.URLTestHistory, detour adapter.Outbound) *OutboundInfo {
 	// historyStorage := h.UrlTestHistory()
 	// if historyStorage == nil {
@@ -234,12 +260,19 @@ func (h *HiddifyInstance) GetProxyInfo(url_test_history *adapter.URLTestHistory,
 		// where its server is, its entry, beside its exit (hiddify-app #2837)
 		out.ServerIpinfo = serverIpInfoMessage(url_test_history.ServerIpInfo, url_test_history.ServerIpInfoFromCache, protectedRun())
 	}
+	// a group shows the ping of a member, but the check went through the member
+	if !out.IsGroup {
+		out.TransferCheck = transferCheckMessage(url_test_history)
+	}
 	// not ready, so not tested: why it is not ready says more than an earlier test did
 	if err := adapter.StatusError(detour); err != nil {
 		out.Error = err.Error()
 	}
+	out.FieldErrors = fieldErrors(out.Tag)
 	// its search gave up: the app may ask the user for a deep search
 	out.DeepSearchAvailable = adapter.DeepSearchAvailable(detour)
+	// its server waits for a code or a choice: the app asks the user (AnswerAuthChallenge)
+	out.AuthChallenge = authChallenge(detour)
 	if deps := detour.Dependencies(); len(deps) == 1 {
 		out.Detour = deps[0]
 	}
@@ -328,6 +361,11 @@ func (h *HiddifyInstance) GetAllProxiesInfo(hismap map[string]*adapter.URLTestHi
 			}
 		}
 		group.Selected = selectedTag
+		if !onlyGroupitems {
+			// not in the main list: nothing there shows it, and a pool's change of slots would
+			// send that list again for nothing
+			group.InUse = membersInUse(iGroup)
+		}
 
 		// outbounds_converted[iGroup.Tag()].GroupSelectedOutbound = &group.Selected
 		if cacheFile != nil {
@@ -360,9 +398,46 @@ func (h *HiddifyInstance) GetAllProxiesInfo(hismap map[string]*adapter.URLTestHi
 		if hop := chainHop(box); hop != "" { // none with the chain off
 			groups.ChainHop = infoOf(hop)
 		}
+		listed := slices.Collect(maps.Keys(converted))
+		for _, tag := range detoursOf(box.Outbound().Outbound, listed) {
+			if info := infoOf(tag); info != nil {
+				groups.Detours = append(groups.Detours, info)
+			}
+		}
 	}
 
 	return &groups
+}
+
+// detoursOf are the proxies that the listed ones go through, nearest first, without those that are
+// listed themselves. Of a group it is the member in use; of one that spreads the connections, none.
+func detoursOf(find func(tag string) (adapter.Outbound, bool), listed []string) []string {
+	slices.Sort(listed) // the same proxies give the same list: the main one is sent only when it changed
+	seen := make(map[string]bool)
+	for _, tag := range listed {
+		seen[tag] = true
+	}
+	var detours []string
+	queue := listed
+	for i := 0; i < len(queue); i++ {
+		out, loaded := find(queue[i])
+		if !loaded {
+			continue
+		}
+		through := out.Dependencies()
+		if group, isGroup := out.(adapter.OutboundGroup); isGroup {
+			through = []string{connectedVia(group)}
+		} else if i >= len(listed) {
+			detours = append(detours, out.Tag())
+		}
+		for _, tag := range through {
+			if tag != "" && !seen[tag] {
+				seen[tag] = true
+				queue = append(queue, tag)
+			}
+		}
+	}
+	return detours
 }
 
 func isChainTag(tag string) bool {
@@ -466,6 +541,9 @@ func (h *HiddifyInstance) AllProxiesInfoStream(stream grpc.ServerStreamingServer
 	// the monitoring may not test again for minutes
 	deepch, unsubscribeDeepSearch := adapter.SubscribeDeepSearch()
 	defer unsubscribeDeepSearch()
+	// a server asked the user for a code, or got it: the code may live for half a minute only
+	authch, unsubscribeAuth := adapter.SubscribeAuthChallenge()
+	defer unsubscribeAuth()
 	// a proxy was marked as used, or the marks were cleared
 	usedch, unsubscribeUsedMarks := subscribeUsedMarks()
 	defer unsubscribeUsedMarks()
@@ -506,6 +584,11 @@ func (h *HiddifyInstance) AllProxiesInfoStream(stream grpc.ServerStreamingServer
 				timerCh = timer.C
 			}
 		case <-deepch:
+			if timer == nil {
+				timer = time.NewTimer(debounceWindow)
+				timerCh = timer.C
+			}
+		case <-authch:
 			if timer == nil {
 				timer = time.NewTimer(debounceWindow)
 				timerCh = timer.C

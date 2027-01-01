@@ -99,6 +99,9 @@ metadata.json
     Not encrypted. Generic information anyone with the report can read: the app version and
     build, the system, the connection state, the settings without passwords or keys, and the
     list of crash reports. No config, server, address or log.
+    coreState is the state of the core that wrote this report. On iPhone, iPad and desktop another
+    core may run the tunnel (in the VPN extension or the background service), and STOPPED is
+    then normal here: core.state is the state of that one.
 
 goroutines/, crash_reports/ and app/
     Not encrypted. Stack traces: the previous run's goroutines, the core's crashes and the app's
@@ -106,7 +109,8 @@ goroutines/, crash_reports/ and app/
 
 unclean_exits/
     Not encrypted. Runs that ended while the core ran, without a stop: when, and how much memory
-    the core used. No config, server or address.
+    the core used. No config, server or address. Not every one is a crash: "rebooted" and "updated"
+    tell a restart of the device or an update of the app. Runs of an older version have neither.
 
 `)
 	if encrypted {

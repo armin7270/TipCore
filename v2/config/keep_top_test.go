@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -137,7 +138,7 @@ func TestKeepTopMakesClientEndpointsLazy(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if managed := ApplyKeepTop(options, opts, candidates); managed != 5 {
+	if managed := ApplyKeepTop(options, opts, candidates, nil); managed != 5 {
 		t.Fatalf("managed %d, want 5", managed)
 	}
 	// the ones at rest are looked at again every hour, not only when a kept one dies
@@ -200,7 +201,7 @@ func TestKeepTopNeverMakesChainHopsLazy(t *testing.T) {
 		if tags := LazyProxyTags(options); slices.ContainsFunc(tags, isChainHop) {
 			t.Errorf("%s: LazyProxyTags of the built config has a hop: %v", settings, tags)
 		}
-		if managed := ApplyKeepTop(options, opts, append(candidates, hops...)); managed != len(candidates) {
+		if managed := ApplyKeepTop(options, opts, append(candidates, hops...), nil); managed != len(candidates) {
 			t.Errorf("%s: managed %d, want %d", settings, managed, len(candidates))
 		}
 		for _, end := range options.Endpoints {
@@ -236,7 +237,7 @@ func TestKeepTopOffWhenTheProfileHasNoMoreProxiesThanItKeeps(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if managed := ApplyKeepTop(options, opts, candidates); managed != tc.managed {
+		if managed := ApplyKeepTop(options, opts, candidates, nil); managed != tc.managed {
 			t.Errorf("keep-top %d: managed %d, want %d", tc.keepTop, managed, tc.managed)
 		}
 		lazy := 0
@@ -286,8 +287,8 @@ const keepKindsProfile = `{"outbounds":[
 ],"endpoints":[{"type":"warp","tag":"warp"}]}`
 
 // keep-top-protocols and keep-top-transports run only the proxies of those kinds, both of them
-// when both are set; a proxy that has no transport to choose is of none; and when no proxy is of
-// them, they all run, not none.
+// when both are set; a proxy that has no transport to choose is of none, and stays only when its
+// protocol is chosen; and when no proxy is of them, they all run, not none.
 func TestKindProxies(t *testing.T) {
 	ctx := libbox.BaseContext(nil)
 	kinds := func(settings string) []string {
@@ -320,6 +321,9 @@ func TestKindProxies(t *testing.T) {
 		`{"keep-top-transports":["ws"]}`:                                                {"trojan-ws"},
 		`{"keep-top-protocols":["vless"],"keep-top-transports":["ws"]}`:                 nil, // none: all run
 		`{"keep-top-protocols":["vless","trojan"],"keep-top-transports":["ws","grpc"]}`: {"trojan-ws", "vless-grpc"},
+		`{"keep-top-protocols":["vless","hysteria2"],"keep-top-transports":["grpc"]}`:   {"hy2", "vless-grpc"},
+		`{"keep-top-protocols":["vless","Hysteria2"],"keep-top-transports":["ws"]}`:     {"hy2"},
+		`{"keep-top-protocols":["warp"],"keep-top-security":["reality"]}`:               {"warp"},
 		`{"keep-top-protocols":["tuic"]}`:                                               nil,
 		`{"keep-top-protocols":[" ",""]}`:                                               nil,
 	} {
@@ -353,11 +357,54 @@ func TestKeepTopFirstFoundReachesTheConfig(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if ApplyKeepTop(options, opts, LazyProxyTags(input)) == 0 {
+		if ApplyKeepTop(options, opts, LazyProxyTags(input), nil) == 0 {
 			t.Fatalf("%s: keep top is off", settings)
 		}
 		if got := options.Experimental.Monitoring.KeepTop.FirstFound; got != want {
 			t.Errorf("%s: first_found = %v, want %v", settings, got, want)
+		}
+	}
+}
+
+// keep-top-max limits the working ones: the first so many that answer end the pick. In a profile with no
+// more proxies than that, only the ones that do not answer rest (hiddify-app #3169).
+func TestKeepTopMaxOfTheWorkingOnes(t *testing.T) {
+	ctx := libbox.BaseContext(nil)
+	type result struct {
+		count, firstFoundCount int
+		answering, firstFound  bool
+	}
+	for _, c := range []struct {
+		total    int
+		settings string
+		want     result
+	}{
+		{20, `"keep-top":-2,"keep-top-max":8`, result{8, 8, false, true}},
+		{8, `"keep-top":-2,"keep-top-max":8`, result{0, 0, true, false}},
+		{20, `"keep-top":-2`, result{0, 0, true, false}},
+		{20, `"keep-top":-2,"keep-top-max":1`, result{3, 3, false, true}}, // another to fail over to
+		{20, `"keep-top":-2,"keep-top-max":1,"default-proxy":"first"`, result{1, 1, false, true}},
+		{20, `"keep-top":5,"keep-top-max":8`, result{5, 20, false, false}}, // not of a count
+	} {
+		var outbounds []string
+		for i := range c.total {
+			outbounds = append(outbounds, fmt.Sprintf(`{"type":"socks","tag":"p%d","server":"127.0.0.1","server_port":%d}`, i, 1081+i))
+		}
+		input, err := ReadSingOptions(ctx, &ReadOptions{Content: `{"outbounds":[` + strings.Join(outbounds, ",") + `]}`})
+		if err != nil {
+			t.Fatal(err)
+		}
+		opts := chainTestOptions(t, `{"chain-status":"off",`+c.settings+`}`)
+		options, err := BuildConfig(ctx, opts, &ReadOptions{Options: input})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if managed := ApplyKeepTop(options, opts, LazyProxyTags(input), nil); managed != c.total {
+			t.Fatalf("%s of %d: keep top manages %d", c.settings, c.total, managed)
+		}
+		keepTop := options.Experimental.Monitoring.KeepTop
+		if got := (result{keepTop.Count, keepTop.FirstFoundCount, keepTop.Answering, keepTop.FirstFound}); got != c.want {
+			t.Errorf("%s of %d: %+v, want %+v", c.settings, c.total, got, c.want)
 		}
 	}
 }
@@ -370,15 +417,16 @@ const keepSecurityProfile = `{"outbounds":[
 ]}`
 
 // keep-top-security runs only the proxies of that security; one with none of its own to choose
-// (Hysteria2) is of none; with the protocols, both must match.
+// (Hysteria2) is of none, and stays only when its protocol is chosen; with the protocols, both must match.
 func TestKindProxiesBySecurity(t *testing.T) {
 	ctx := libbox.BaseContext(nil)
 	for settings, want := range map[string][]string{
-		`{"keep-top-security":["reality"]}`:                                       {"reality"},
-		`{"keep-top-security":["TLS"]}`:                                           {"tls"},
-		`{"keep-top-security":["reality","none"]}`:                                {"plain", "reality"},
-		`{"keep-top-security":["reality"],"keep-top-protocols":["trojan"]}`:       nil, // none: all run
-		`{"keep-top-security":["reality","none"],"keep-top-protocols":["vless"]}`: {"reality"},
+		`{"keep-top-security":["reality"]}`:                                            {"reality"},
+		`{"keep-top-security":["TLS"]}`:                                                {"tls"},
+		`{"keep-top-security":["reality","none"]}`:                                     {"plain", "reality"},
+		`{"keep-top-security":["reality"],"keep-top-protocols":["trojan"]}`:            nil, // none: all run
+		`{"keep-top-security":["reality","none"],"keep-top-protocols":["vless"]}`:      {"reality"},
+		`{"keep-top-security":["reality"],"keep-top-protocols":["vless","hysteria2"]}`: {"hy2", "reality"},
 	} {
 		var hopt HiddifyOptions
 		if err := json.Unmarshal([]byte(settings), &hopt); err != nil {
@@ -396,6 +444,51 @@ func TestKindProxiesBySecurity(t *testing.T) {
 		if !slices.Equal(got, want) {
 			t.Errorf("%s: kept %v, want %v", settings, got, want)
 		}
+	}
+}
+
+// keep-top-ports runs only the proxies whose server is on those ports; one with no single port (port
+// hopping, WARP) is on none, and stays only when its protocol is chosen.
+func TestKindProxiesByPort(t *testing.T) {
+	ctx := libbox.BaseContext(nil)
+	const profile = `{"outbounds":[
+	{"type":"vless","tag":"a443","server":"127.0.0.1","server_port":443,"uuid":"5f1f3a5e-0a3e-4a57-8f2e-0d6b1c1f0a01"},
+	{"type":"trojan","tag":"b8443","server":"127.0.0.1","server_port":8443,"password":"x"},
+	{"type":"hysteria2","tag":"hy443","server":"127.0.0.1","server_port":443,"password":"x","tls":{"enabled":true}},
+	{"type":"hysteria2","tag":"hop","server":"127.0.0.1","server_port":443,"server_ports":["2000:3000"],"password":"x","tls":{"enabled":true}}
+],"endpoints":[
+	{"type":"warp","tag":"warp"},
+	{"type":"wireguard","tag":"wg","address":["10.0.0.2/32"],"private_key":"YNXtAzepDqRv9H52osJVDQnznT5AM11eCC3ESpwSt04=",
+	 "peers":[{"address":"127.0.0.1","port":51820,"public_key":"Z1XXLsKYkYxuiYjJIkRvtIKFepCYHTgON+GwPq7SOV4=","allowed_ips":["0.0.0.0/0"]}]}
+]}`
+	for settings, want := range map[string][]string{
+		`{"keep-top-ports":[443]}`:                                    {"a443", "hy443"},
+		`{"keep-top-ports":[8443,51820]}`:                             {"b8443", "wg"},
+		`{"keep-top-ports":[443],"keep-top-protocols":["hysteria2"]}`: {"hop", "hy443"},
+		`{"keep-top-ports":[8443],"keep-top-protocols":["warp"]}`:     {"warp"},
+		`{"keep-top-ports":[443],"keep-top-security":["none"]}`:       {"a443"},
+		`{"keep-top-ports":[80]}`:                                     nil, // none: all run
+	} {
+		var hopt HiddifyOptions
+		if err := json.Unmarshal([]byte(settings), &hopt); err != nil {
+			t.Fatal(err)
+		}
+		input, err := ReadSingOptions(ctx, &ReadOptions{Content: profile})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var got []string
+		for tag := range KindProxies(input, &hopt) {
+			got = append(got, tag)
+		}
+		slices.Sort(got)
+		if !slices.Equal(got, want) {
+			t.Errorf("%s: kept %v, want %v", settings, got, want)
+		}
+	}
+	filter := ChainProfileFilter{KeepTopPorts: []int{443}}
+	if over := filter.over(&HiddifyOptions{KeepTopPorts: []int{80}}); !slices.Equal(over.KeepTopPorts, []int{443}) {
+		t.Errorf("the hop runs the ports of the main profile: %v", over.KeepTopPorts)
 	}
 }
 
@@ -418,7 +511,7 @@ func TestKeepTopMaxPingReachesTheConfig(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		managed := ApplyKeepTop(options, opts, LazyProxyTags(input))
+		managed := ApplyKeepTop(options, opts, LazyProxyTags(input), nil)
 		if want < 0 {
 			if managed != 0 {
 				t.Errorf("%s: keep top is on", settings)
@@ -431,5 +524,95 @@ func TestKeepTopMaxPingReachesTheConfig(t *testing.T) {
 		if got := time.Duration(options.Experimental.Monitoring.KeepTop.MaxDelay); got != want {
 			t.Errorf("%s: max_delay = %v, want %v", settings, got, want)
 		}
+	}
+}
+
+// keep-top-same-country reaches sing-box's keep_top.same_country, and turns keep top on by itself,
+// also with every proxy kept and with a count no larger than the profile (hiddify-app #3092).
+func TestKeepTopSameCountryReachesTheConfig(t *testing.T) {
+	ctx := libbox.BaseContext(nil)
+	for settings, on := range map[string]bool{
+		`{"chain-status":"off","keep-top":-1,"keep-top-same-country":true}`: true,
+		`{"chain-status":"off","keep-top":50,"keep-top-same-country":true}`: true,
+		`{"chain-status":"off","keep-top":-1}`:                              false,
+		`{"chain-status":"off","keep-top":50}`:                              false,
+	} {
+		input, err := ReadSingOptions(ctx, &ReadOptions{Content: keepTopEndpointsProfile})
+		if err != nil {
+			t.Fatal(err)
+		}
+		opts := chainTestOptions(t, settings)
+		options, err := BuildConfig(ctx, opts, &ReadOptions{Options: input})
+		if err != nil {
+			t.Fatal(err)
+		}
+		managed := ApplyKeepTop(options, opts, LazyProxyTags(input), nil)
+		if (managed > 0) != on {
+			t.Fatalf("%s: keep top manages %d", settings, managed)
+		}
+		if on && !options.Experimental.Monitoring.KeepTop.SameCountry {
+			t.Errorf("%s: same_country is not set", settings)
+		}
+	}
+}
+
+// A proxy the filter leaves out but a kept one goes through runs, and is in no group: the automatic
+// groups picked it as if the user had asked for it (hiddify-app #3125). Keep top neither chooses it
+// nor counts it.
+func TestHelperProxiesAreInNoGroup(t *testing.T) {
+	ctx := libbox.BaseContext(nil)
+	const profile = `{"outbounds":[
+		{"type":"psiphon","tag":"psiphon"},
+		{"type":"socks","tag":"socks","server":"127.0.0.1","server_port":1081},
+		{"type":"trojan","tag":"t1","server":"127.0.0.1","server_port":1082,"password":"x","detour":"psiphon"},
+		{"type":"trojan","tag":"t2","server":"127.0.0.1","server_port":1083,"password":"x","detour":"socks"},
+		{"type":"trojan","tag":"t3","server":"127.0.0.1","server_port":1084,"password":"x"}
+	]}`
+	input, err := ReadSingOptions(ctx, &ReadOptions{Content: profile})
+	if err != nil {
+		t.Fatal(err)
+	}
+	opts := chainTestOptions(t, `{"chain-status":"off","keep-top":-1,"keep-top-max-ping":900,"keep-top-protocols":["trojan"]}`)
+	keep := KindProxies(input, opts)
+	KeepOnlyProxies(ctx, input, keep)
+	helpers := HelperProxies(input, keep)
+	if len(helpers) != 2 || !helpers["psiphon"] || !helpers["socks"] {
+		t.Fatalf("helpers = %v", helpers)
+	}
+	if left := WithoutHelpers(map[string]bool{"socks": true}, helpers); left != nil {
+		t.Fatalf("a helper alone fits a later filter: %v", left)
+	}
+	candidates := LazyProxyTags(input)
+	options, err := BuildConfig(ctx, opts, &ReadOptions{Options: input, Helpers: helpers})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if managed := ApplyKeepTop(options, opts, candidates, helpers); managed != 3 {
+		t.Fatalf("keep top manages %d, want the 3 trojans", managed)
+	}
+	if got := options.Experimental.Monitoring.KeepTop.Helpers; !slices.Equal(got, []string{"socks"}) {
+		t.Fatalf("keep_top.helpers = %v, want the lazy one", got)
+	}
+	lazy, groups := map[string]bool{}, 0
+	for _, out := range options.Outbounds {
+		lazy[out.Tag] = out.Lazy
+		if members := groupMembers(out); len(members) > 0 {
+			groups++
+			if slices.Contains(members, "psiphon") || slices.Contains(members, "socks") {
+				t.Errorf("%s has a helper: %v", out.Tag, members)
+			}
+			if !slices.Contains(members, "t1") || !slices.Contains(members, "t3") {
+				t.Errorf("%s = %v", out.Tag, members)
+			}
+		}
+	}
+	if groups != 3 {
+		t.Errorf("%d groups, want select, lowest and balance", groups)
+	}
+	if isLazy, runs := lazy["psiphon"]; !runs || isLazy {
+		t.Error("psiphon has to run the whole time for t1")
+	}
+	if !lazy["socks"] || !lazy["t2"] {
+		t.Errorf("lazy = %v", lazy)
 	}
 }

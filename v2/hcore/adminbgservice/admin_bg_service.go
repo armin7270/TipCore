@@ -46,6 +46,8 @@ type hiddifyAdminBG struct {
 	engineRunning atomic.Bool
 	// killSwitch keeps the kill switch's firewall rule (see kill_switch.go); nil in tests
 	killSwitch *killSwitchGuard
+	// lanSharing keeps the firewall rule of the LAN sharing port (see lan_sharing.go); nil in tests
+	lanSharing *lanSharingGuard
 	// fullStarts counts the engine starts and restarts called and not yet returned: a Stop that
 	// cancels one is the user's stop, though no engine runs yet
 	fullStarts atomic.Int32
@@ -54,11 +56,14 @@ type hiddifyAdminBG struct {
 	stopByManager func() error
 }
 
-// applyEngine starts the full engine (adminbg.Apply) and stopEngine stops it (adminbg.StopEngine);
-// variables for the tests.
+// applyEngine starts the full engine (adminbg.Apply), reloadEngine hot reloads it (adminbg.Reload)
+// and stopEngine stops it (adminbg.StopEngine); variables for the tests.
 var (
-	applyEngine = adminbg.Apply
-	stopEngine  = adminbg.StopEngine
+	applyEngine  = adminbg.Apply
+	reloadEngine = adminbg.Reload
+	stopEngine   = adminbg.StopEngine
+	// resetConnections closes the engine's connections, which are then made again
+	resetConnections = hcore.ResetConnections
 )
 
 // exitProcess ends the service's process; a variable for the tests.
@@ -121,6 +126,8 @@ func (s *hiddifyAdminBG) Start(ctx context.Context, in *AdminBgStartRequest) (re
 
 func (s *hiddifyAdminBG) startBridge(cancel context.Context, in *AdminBgStartRequest) (*AdminBgResponse, error) {
 	s.closeRunning()
+	// the rule is of the full core's TUN and sockets, and nothing would remove it after a bridge
+	_ = s.killSwitch.release("a tunnel without the kill switch starts")
 	if in.ServerPort == 0 {
 		in.ServerPort = 12334
 	}
@@ -148,14 +155,17 @@ func (s *hiddifyAdminBG) startBridge(cancel context.Context, in *AdminBgStartReq
 // for a start and a reload, which differ only in how the engine applies them.
 // fullCoreDirectories are the base and working dirs of the engine the service runs.
 func fullCoreDirectories() (base string, work string) {
-	base = filepath.Join(serviceDataDirectory(), "core")
+	base = filepath.Join(serviceDataDirectory(), coreDirectoryName)
 	return base, filepath.Join(base, "work")
 }
 
 func fullCoreOptions(in *AdminBgStartRequest) (*adminbg.Options, error) {
 	base, work := fullCoreDirectories()
 	temp := filepath.Join(base, "temp")
-	for _, directory := range []string{base, work, temp, filepath.Join(work, "data")} {
+	if err := prepareCoreDirectory(base); err != nil {
+		return nil, err
+	}
+	for _, directory := range []string{work, temp, filepath.Join(work, "data")} {
 		if err := os.MkdirAll(directory, 0o700); err != nil {
 			return nil, err
 		}
@@ -187,6 +197,11 @@ func fullCoreOptions(in *AdminBgStartRequest) (*adminbg.Options, error) {
 
 func (s *hiddifyAdminBG) startFullCore(cancel context.Context, in *AdminBgStartRequest) error {
 	s.closeRunning()
+	// an app that quit just after it asked: nothing would stop this engine but watchOwner, which keeps the
+	// kill switch's firewall, and the computer would be offline with no app
+	if owner := in.GetOwnerPid(); owner > 0 && !hprocess.Alive(owner) {
+		return fmt.Errorf("the app that asked for the VPN is gone")
+	}
 	options, err := fullCoreOptions(in)
 	if err != nil {
 		return err
@@ -198,6 +213,7 @@ func (s *hiddifyAdminBG) startFullCore(cancel context.Context, in *AdminBgStartR
 	}
 	s.fullCore = true
 	s.setRunning()
+	s.lanSharing.apply(options.SettingsJSON)
 	s.watching = make(chan struct{})
 	go s.watchOwner(in.GetOwnerPid(), s.watching)
 	return nil
@@ -238,14 +254,27 @@ func (s *hiddifyAdminBG) Reload(ctx context.Context, in *AdminBgStartRequest) (r
 	}
 	options, err := fullCoreOptions(in)
 	if err == nil {
-		// the kill switch turned on or off with the other settings
-		s.killSwitch.apply(options.SettingsJSON)
-		err = adminbg.Reload(cancel, options, nil)
+		err = s.reloadWith(cancel, options, runtime.GOOS)
+	}
+	if err == nil {
+		s.lanSharing.apply(options.SettingsJSON)
 	}
 	if err != nil {
 		return &AdminBgResponse{Message: err.Error()}, err
 	}
 	return &AdminBgResponse{Message: "OK"}, nil
+}
+
+// reloadWith has the running engine take options, and the kill switch, which may be turned on or off with them.
+func (s *hiddifyAdminBG) reloadWith(cancel context.Context, options *adminbg.Options, system string) error {
+	set := s.killSwitch.apply(options.SettingsJSON)
+	err := reloadEngine(cancel, options, nil)
+	if set && system == "darwin" {
+		// pf lets a connection pass only from its first packet on: those the engine has to its servers
+		// would hang until they time out
+		resetConnections()
+	}
+	return err
 }
 
 var resourceNamePattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*$`)
@@ -331,6 +360,8 @@ func (s *hiddifyAdminBG) closeRunning() error {
 		// report "stopped" while the TUN was still tearing down, so a reconnect could
 		// race and leave a dead interface (Connected UI, IP unchanged).
 		started := time.Now()
+		// first: an engine slow to close must not keep the firewall open
+		s.lanSharing.remove()
 		err := stopEngine()
 		log.Printf("admin_bgservice: StopEngine took %s (err=%v)", time.Since(started), err)
 		s.fullCore = false
@@ -393,7 +424,7 @@ func makeTunnelConfig(in *AdminBgStartRequest) option.Options {
 		Route: &option.RouteOptions{
 			AutoDetectInterface: true,
 			DefaultInterface:    routedVPNInterface(),
-			Final:               "socks-out",
+			Final:               option.OutboundReference{Tag: "socks-out"},
 			Rules: []option.Rule{
 				{
 					Type: C.RuleTypeDefault,
@@ -410,7 +441,7 @@ func makeTunnelConfig(in *AdminBgStartRequest) option.Options {
 						RuleAction: option.RuleAction{
 							Action: C.RuleActionTypeRoute,
 							RouteOptions: option.RouteActionOptions{
-								Outbound: "direct-out",
+								Outbound: option.OutboundReference{Tag: "direct-out"},
 							},
 						},
 					},
@@ -426,26 +457,30 @@ func makeTunnelConfig(in *AdminBgStartRequest) option.Options {
 // long as it runs, and a start that hung held this stop, and the kill switch's rule, for good.
 // That start was the user's stop as well.
 //
+// The rule goes also when no engine runs: the app may have stopped it by itself just before (to connect
+// again, or because the core failed), and the user who stops then would stay offline.
+//
+// With keep_kill_switch it is the app that stops, not the user: the rule stays, and a release the
+// user's own stop has already set goes on.
+//
 // Whether it is the user's stop is read, and the rule's end is set, before the lock and the close:
 // closing an engine has no time limit, and one that hung kept the computer offline for good.
-func (s *hiddifyAdminBG) Stop(ctx context.Context, _ *hcommon.Empty) (*AdminBgResponse, error) {
-	userStop := s.fullStarts.Load() > 0 || s.engineRunning.Load()
+func (s *hiddifyAdminBG) Stop(ctx context.Context, in *AdminBgStopRequest) (*AdminBgResponse, error) {
+	byUser := !in.GetKeepKillSwitch()
 	adminbg.CancelStart()
-	if userStop {
+	if byUser {
 		s.killSwitch.userStopping()
 	}
 	s.mutex.Lock()
 	defer s.mutex.Unlock()
 	if s.box == nil && !s.fullCore {
-		if userStop {
+		if byUser {
 			s.killSwitch.userStopped()
 		}
 		return s.withKillSwitch(&AdminBgResponse{Message: "Not Started"}), nil
 	}
-	// a start that got the lock first runs an engine now
-	userStop = userStop || s.fullCore
 	err := s.closeRunning()
-	if userStop {
+	if byUser {
 		s.killSwitch.userStopped()
 	}
 	if err != nil {

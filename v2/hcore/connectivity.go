@@ -25,7 +25,8 @@ const connectivityRecheck = 2 * time.Second
 
 // connectivitySettle is the least time between two looks caused by monitor events. A test cycle
 // reports a result for every proxy within moments, and looking at each one cost the memory limited
-// iOS extension too much.
+// iOS extension too much. A core that waits for its first ping does not settle: the monitor gathers a
+// burst itself, and this half second was added to every connect.
 const connectivitySettle = 500 * time.Millisecond
 
 // running are the states of a core that is up.
@@ -71,14 +72,29 @@ func (h *HiddifyInstance) watchConnectivity(ctx context.Context) {
 			defer monitor.UnsubscribeGroup("", sub)
 		}
 	}
+	h.followConnectivity(ctx, changes)
+}
+
+// followConnectivity looks at the pings at each change, and every connectivityRecheck, until ctx ends.
+func (h *HiddifyInstance) followConnectivity(ctx context.Context, changes <-chan monitoring.GroupEvent) {
 	ticker := time.NewTicker(connectivityRecheck)
 	defer ticker.Stop()
+	var told ConnectionInfo
 	for {
-		h.updateConnectivity(ctx)
+		if state, ok := h.updateConnectivity(ctx); ok {
+			h.tellConnection(state, &told)
+		}
 		select {
 		case <-ctx.Done():
 			return
-		case <-changes:
+		case _, open := <-changes:
+			if !open {
+				changes = nil
+				continue
+			}
+			if currentCoreState() == CoreStates_WAITING {
+				continue // the user waits for the first ping: it is shown at once
+			}
 			// let the rest of the burst arrive; those that do are folded into one look
 			select {
 			case <-ctx.Done():
@@ -129,14 +145,13 @@ func (h *HiddifyInstance) proxiesConnectivity() CoreStates {
 		return CoreStates_WAITING
 	}
 	monitor := monitoring.Get(ctx)
-	histories := monitor.OutboundsHistory("")
 	lowest, ok := box.Outbound().Outbound(config.OutboundURLTestTag)
 	if !ok {
-		return decideConnectivity(0, true, selectProxyLeaves(box, histories, monitor.Parked))
+		return decideConnectivity(0, true, selectProxyLeaves(box, monitor.OutboundHistory, monitor.Parked))
 	}
 	group, isGroup := lowest.(adapter.OutboundGroup)
 	if !isGroup {
-		return decideConnectivity(historyDelay(histories[config.OutboundURLTestTag]), false, nil)
+		return decideConnectivity(historyDelay(monitor.OutboundHistory(config.OutboundURLTestTag)), false, nil)
 	}
 	var leaves []int32
 	for _, tag := range group.All() {
@@ -144,14 +159,14 @@ func (h *HiddifyInstance) proxiesConnectivity() CoreStates {
 		if !isProxyTag(tag) || isGroupTag(box, tag) || monitor.Parked(tag) {
 			continue
 		}
-		leaves = append(leaves, historyDelay(histories[tag]))
+		leaves = append(leaves, historyDelay(monitor.OutboundHistory(tag)))
 	}
-	return decideConnectivity(historyDelay(histories[config.OutboundURLTestTag]), true, leaves)
+	return decideConnectivity(historyDelay(monitor.OutboundHistory(config.OutboundURLTestTag)), true, leaves)
 }
 
 // selectProxyLeaves are delays of non-group proxy members of "select" (the one proxy when
 // "lowest" was not built).
-func selectProxyLeaves(box *sbox.Box, histories map[string]*adapter.URLTestHistory, rests func(string) bool) []int32 {
+func selectProxyLeaves(box *sbox.Box, history func(string) *adapter.URLTestHistory, rests func(string) bool) []int32 {
 	sel, ok := box.Outbound().Outbound(config.OutboundSelectTag)
 	if !ok {
 		return nil
@@ -159,7 +174,7 @@ func selectProxyLeaves(box *sbox.Box, histories map[string]*adapter.URLTestHisto
 	group, isGroup := sel.(adapter.OutboundGroup)
 	if !isGroup {
 		if isProxyTag(sel.Tag()) {
-			return []int32{historyDelay(histories[sel.Tag()])}
+			return []int32{historyDelay(history(sel.Tag()))}
 		}
 		return nil
 	}
@@ -168,7 +183,7 @@ func selectProxyLeaves(box *sbox.Box, histories map[string]*adapter.URLTestHisto
 		if !isProxyTag(tag) || isGroupTag(box, tag) || rests(tag) {
 			continue
 		}
-		leaves = append(leaves, historyDelay(histories[tag]))
+		leaves = append(leaves, historyDelay(history(tag)))
 	}
 	return leaves
 }

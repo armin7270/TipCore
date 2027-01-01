@@ -10,8 +10,8 @@ import (
 
 	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/option"
+	"github.com/sagernet/sing-wireguard/hiddify"
 	"github.com/sagernet/sing/common/json/badoption"
-	"github.com/sagernet/wireguard-go/hiddify"
 )
 
 // Chain hops ("extra security" / "unblocker") configured in the app settings.
@@ -118,6 +118,10 @@ type ChainWarpScannerOptions struct {
 	Ports []uint16 `json:"ports,omitempty"`
 	// CIDRs to draw addresses from; Cloudflare's WARP ranges when empty.
 	CIDRs []string `json:"cidrs,omitempty"`
+	// Colos are the only Cloudflare data centers whose endpoints are used, by airport code (all when
+	// empty), and ExcludeColos those never used.
+	Colos        []string `json:"colos,omitempty"`
+	ExcludeColos []string `json:"exclude-colos,omitempty"`
 	// NoisePresets to try, in order; all of them when empty.
 	NoisePresets []string `json:"noise-presets,omitempty"`
 	// ChainSearchOptions: how long and how hard the search goes on, on the unblocker hop.
@@ -166,6 +170,9 @@ type ChainWarpMasqueOptions struct {
 	UDPKeepalivePeriod   int    `json:"udp-keepalive,omitempty"`
 	UDPInitialPacketSize uint16 `json:"udp-initial-packet-size,omitempty"`
 	ReconnectDelay       int    `json:"reconnect-delay,omitempty"`
+	// DisableConnectionID connects over HTTP/3 without a QUIC connection ID. Cloudflare ends some
+	// connections without one, so it is only for a network that blocks those that have it.
+	DisableConnectionID bool `json:"disable-connection-id,omitempty"`
 
 	TLSInsecure bool `json:"tls-insecure,omitempty"`
 	TLSFragment bool `json:"tls-fragment,omitempty"`
@@ -250,6 +257,9 @@ type ChainProfileOptions struct {
 	Content string `json:"content,omitempty"`
 	// Path overrides where the config is read from (tests, the CLI).
 	Path string `json:"path,omitempty"`
+	// Filter picks which of that profile's proxies the hop runs. Unset (a request of an older app), the
+	// main profile's keep-top picks among them too. See ChainProfileFilter.
+	Filter *ChainProfileFilter `json:"filter,omitempty"`
 }
 
 // ChainModeDisplayName is the user-facing WARP/Psiphon label for a chain mode.
@@ -342,7 +352,7 @@ func setChainHop(ctx context.Context, opt *HiddifyOptions, outbounds *[]option.O
 		return nil
 	case ChainStatusExtraSecurity:
 		hop = opt.ExtraSecurity
-		tag = ChainHopTag(ChainStatusExtraSecurity, hop.Mode)
+		tag = opt.mainDetour()
 		detour = OutboundSelectTag // the hop follows the proxy chosen in select
 	case ChainStatusUnblocker:
 		hop = opt.Unblocker
@@ -363,7 +373,6 @@ func setChainHop(ctx context.Context, opt *HiddifyOptions, outbounds *[]option.O
 	}
 
 	if opt.ChainStatus == ChainStatusExtraSecurity {
-		OutboundMainDetour = tag
 		return nil
 	}
 	// the resolver the proxies use without the hop (route.default_domain_resolver)
@@ -379,8 +388,13 @@ func setChainHop(ctx context.Context, opt *HiddifyOptions, outbounds *[]option.O
 			directs[outbound.Tag] = true
 		}
 	}
-	for i := range *outbounds {
-		chainDialer((*outbounds)[i].Options, (*outbounds)[i].Tag, tag, resolver, directs)
+	for _, outbound := range *outbounds {
+		if IsChainUnblockerTag(outbound.Tag) { // a hop of the selectable mode, or a bond of the hop's profile
+			continue
+		}
+		for _, proxy := range withLegs([]option.Outbound{outbound}) {
+			chainDialer(proxy.Options, proxy.Tag, tag, resolver, directs)
+		}
 	}
 	for i := range *endpoints {
 		chainDialer((*endpoints)[i].Options, (*endpoints)[i].Tag, tag, resolver, directs)
@@ -435,8 +449,8 @@ func chainSelectableHop(status string, hop ChainHopOptions, tag, detour string, 
 			Type: C.TypeSelector,
 			Tag:  tag,
 			Options: &option.SelectorOutboundOptions{
-				Outbounds:                 append([]string{lowest}, members...),
-				Default:                   lowest,
+				Outbounds:                 option.OutboundReferences(append([]string{lowest}, members...)...),
+				Default:                   option.OutboundReference{Tag: lowest},
 				InterruptExistConnections: true,
 			},
 		},
@@ -466,10 +480,10 @@ func chainDialer(options any, outboundTag, hopTag string, resolver *option.Domai
 		return
 	}
 	dialer := wrapper.TakeDialerOptions()
-	if dialer.Detour != "" && !directs[dialer.Detour] {
+	if dialer.Detour.Tag != "" && !directs[dialer.Detour.Tag] {
 		return
 	}
-	dialer.Detour = hopTag
+	dialer.Detour = option.OutboundReference{Tag: hopTag}
 	if dialer.DomainResolver == nil || dialer.DomainResolver.Server == "" {
 		dialer.DomainResolver = resolver
 	}
@@ -502,7 +516,7 @@ func chainWarpEndpoint(tag, chainStatus string, warp ChainWarpOptions, detour, m
 		Noise: chainWarpNoise(warp),
 		Mode:  warpMode,
 	}
-	options.Detour = detour
+	options.Detour = option.OutboundReference{Tag: detour}
 	switch chainWarpEndpointSource(chainStatus, warp, detour, warpMode) {
 	case WarpEndpointCustom:
 		// In masque mode the endpoint reads this as the MASQUE peer, not the WireGuard one; in
@@ -602,8 +616,22 @@ func chainWarpScanner(chainStatus string, scanner *ChainWarpScannerOptions) *opt
 		}
 		options.CIDRs = append(options.CIDRs, prefix)
 	}
+	options.Colos = warpColos(scanner.Colos)
+	options.ExcludeColos = warpColos(scanner.ExcludeColos)
 	options.NoisePresets = scanner.NoisePresets
 	return options
+}
+
+// warpColos are the airport codes among names; one that is none is dropped, as a range that does not
+// parse is.
+func warpColos(names []string) []option.WARPScanColo {
+	var colos []option.WARPScanColo
+	for _, name := range names {
+		if colo := option.WARPScanColo(strings.ToUpper(strings.TrimSpace(name))); colo.Check() == nil {
+			colos = append(colos, colo)
+		}
+	}
+	return colos
 }
 
 // chainWarpMasque builds the MASQUE tunnel of the hop. A detour cannot carry QUIC, so the tunnel
@@ -622,6 +650,7 @@ func chainWarpMasque(masque *ChainWarpMasqueOptions, detour string) *option.WARP
 	options.UDPKeepalivePeriod = badoption.Duration(time.Duration(masque.UDPKeepalivePeriod) * time.Second)
 	options.UDPInitialPacketSize = masque.UDPInitialPacketSize
 	options.ReconnectDelay = badoption.Duration(time.Duration(masque.ReconnectDelay) * time.Second)
+	options.DisableConnectionID = masque.DisableConnectionID
 	options.TLS = chainWarpMasqueTLS(masque)
 	if detour != "" {
 		options.VHTTP = "h2"
@@ -703,7 +732,7 @@ func chainPsiphonOutbound(tag, chainStatus string, psiphon ChainPsiphonOptions, 
 	}
 	// "hiddify": the Psiphon config embedded at build time (falls back to the defaults without it)
 	options := &option.PsiphonOutboundOptions{Config: "hiddify", EgressRegion: region}
-	options.Detour = detour
+	options.Detour = option.OutboundReference{Tag: detour}
 	if chainStatus == ChainStatusUnblocker { // behind a detour the core does not scan
 		options.Scanner = chainPsiphonScanner(chainStatus, psiphon.Scanner)
 	}
@@ -727,10 +756,11 @@ func chainUsesPsiphon(opt *HiddifyOptions) bool {
 }
 
 // firstVisiblePsiphon is the tag of the first Psiphon outbound that is not hidden, the one the
-// one-Psiphon rule keeps over a hidden handshake_via helper; empty when every Psiphon is hidden.
-func firstVisiblePsiphon(outbounds []option.Outbound) string {
+// one-Psiphon rule keeps over a hidden handshake_via helper, or one of helpers (HelperProxies);
+// empty when every Psiphon is one of those.
+func firstVisiblePsiphon(outbounds []option.Outbound, helpers map[string]bool) string {
 	for _, out := range outbounds {
-		if out.Type == C.TypePsiphon && !strings.Contains(out.Tag, "§hide§") {
+		if out.Type == C.TypePsiphon && !strings.Contains(out.Tag, "§hide§") && !helpers[out.Tag] {
 			return out.Tag
 		}
 	}
@@ -739,41 +769,19 @@ func firstVisiblePsiphon(outbounds []option.Outbound) string {
 
 // redirectRemovedPsiphon points detours to a dropped Psiphon outbound at the kept one; without a
 // kept one (a Psiphon chain hop replaces them) the detour is cleared: the outbound dials directly,
-// or through the unblocker hop, which setChainHop adds to outbounds without a detour.
+// or through the unblocker hop, which setChainHop adds to outbounds without a detour. The MASQUE
+// handshake_detour (a link's handshake_via) names its helper the same way; without a kept Psiphon the
+// handshake goes the tunnel's own way.
 func redirectRemovedPsiphon(outbounds []option.Outbound, endpoints []option.Endpoint, removed map[string]bool, kept string) {
 	if len(removed) == 0 {
 		return
 	}
-	redirect := func(options any) {
-		wrapper, ok := options.(option.DialerOptionsWrapper)
-		if !ok {
-			return
-		}
-		dialer := wrapper.TakeDialerOptions()
-		if !removed[dialer.Detour] {
-			return
-		}
-		dialer.Detour = kept
-		wrapper.ReplaceDialerOptions(dialer)
-	}
-	// the MASQUE handshake_detour (a link's handshake_via) names its helper the same way; without
-	// a kept Psiphon the handshake goes direct, as a removed detour does
-	handshake := func(detour *string) {
-		if removed[*detour] {
-			*detour = kept
-		}
-	}
+	redirect := func(tag string) (string, bool) { return kept, removed[tag] }
 	for i := range outbounds {
-		redirect(outbounds[i].Options)
-		if masque, ok := outbounds[i].Options.(*option.MASQUEOutboundOptions); ok {
-			handshake(&masque.HandshakeDetour)
-		}
+		eachDetour(outbounds[i].Options, redirect)
 	}
 	for i := range endpoints {
-		redirect(endpoints[i].Options)
-		if warp, ok := endpoints[i].Options.(*option.WARPEndpointOptions); ok && warp.MASQUE != nil {
-			handshake(&warp.MASQUE.HandshakeDetour)
-		}
+		eachDetour(endpoints[i].Options, redirect)
 	}
 }
 

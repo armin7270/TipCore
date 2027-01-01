@@ -10,6 +10,7 @@ import (
 	"github.com/hiddify/hiddify-core/v2/config"
 	"github.com/hiddify/hiddify-core/v2/encodify"
 	hcommon "github.com/hiddify/hiddify-core/v2/hcommon"
+	"github.com/hiddify/ray2sing/ray2sing"
 	"github.com/sagernet/sing-box/hiddify/redact"
 	"github.com/sagernet/sing-box/option"
 )
@@ -119,7 +120,7 @@ func parseProtected(ctx context.Context, in *ParseRequest, path string) (*ParseR
 		u = &config.Unprotected{Stored: opened.Content, Content: opened.Content}
 	}
 	ctx, skipped := config.WithSkippedLinks(ctx)
-	normalized, err := config.ParseConfigBytes(ctx, &config.ReadOptions{Content: string(u.Content)}, true, static.HiddifyOptions, false)
+	normalized, err := config.ParseConfigBytes(ctx, &config.ReadOptions{Content: string(u.Content)}, true, static.settings(), false)
 	if err != nil {
 		if u.Protection != confenc.None {
 			err = redact.New(confenc.SecretStrings(u.Content)).Error(err)
@@ -148,7 +149,16 @@ func parseProtected(ctx context.Context, in *ParseRequest, path string) (*ParseR
 		HasPassword:   u.Protection != confenc.None && confenc.HasPasswordSlot(u.Stored),
 		SkippedLinks:  int32(skipped.Count),
 		SkippedReason: skipped.FirstReason,
+		Skipped:       skippedLinks(skipped.Links),
 	}, nil
+}
+
+func skippedLinks(links []ray2sing.SkippedLink) []*SkippedLink {
+	list := make([]*SkippedLink, len(links))
+	for i, link := range links {
+		list[i] = &SkippedLink{Number: int32(link.Number), Name: link.Name, Reason: link.Reason}
+	}
+	return list
 }
 
 func (s *CoreService) EncodifyEncode(ctx context.Context, in *EncodifyEncodeRequest) (*EncodifyEncodeResponse, error) {
@@ -162,10 +172,21 @@ func (s *CoreService) EncodifyEncode(ctx context.Context, in *EncodifyEncodeRequ
 }
 
 // EncodifyDecode decodes an encodify text, and opens an envelope (a text that needs its opening
-// password), whether it came out of the encodify text or was pasted as it is. Secrets are tried in
-// order for both: this device's HWID, then a password the user typed.
+// password), whether it came out of the encodify text or was pasted as it is. A config encrypted in
+// full gets the prefix back that it was shared without. Secrets are tried in order for both:
+// this device's HWID, then a password the user typed.
 func (s *CoreService) EncodifyDecode(ctx context.Context, in *EncodifyDecodeRequest) (*EncodifyDecodeResponse, error) {
 	resp := &EncodifyDecodeResponse{Status: EncodifyStatus_ENCODIFY_DECODED, Content: []byte(in.Text)}
+	// first: a bare sealed text can look like a locked encodify text by chance, and one that opens is none
+	if full, ok := confenc.RestorePrefix(resp.Content); ok {
+		resp.Content = full
+		return resp, nil
+	}
+	if confenc.IsEnvelope(resp.Content) {
+		if opened, _, err := confenc.OpenEnvelope(resp.Content, in.Secrets...); err == nil {
+			return openedEnvelope(resp, opened), nil
+		}
+	}
 	res, err := encodify.Decode(in.Text, in.Secrets...)
 	switch {
 	case errors.Is(err, encodify.ErrNeedSecret):
@@ -174,9 +195,6 @@ func (s *CoreService) EncodifyDecode(ctx context.Context, in *EncodifyDecodeRequ
 		resp.Content, resp.Method, resp.Lang, resp.Locked = res.Content, string(res.Method), string(res.Lang), res.Locked
 	case confenc.IsEnvelope([]byte(in.Text)):
 	default:
-		if full, ok := bareSealed(in.Text); ok {
-			return &EncodifyDecodeResponse{Status: EncodifyStatus_ENCODIFY_DECODED, Content: []byte(full)}, nil
-		}
 		return &EncodifyDecodeResponse{Status: EncodifyStatus_ENCODIFY_NOT_ENCODED}, nil
 	}
 	if confenc.IsEnvelope(resp.Content) {
@@ -192,27 +210,24 @@ func (s *CoreService) EncodifyDecode(ctx context.Context, in *EncodifyDecodeRequ
 			full := confenc.FullPrefix + rest
 			return &EncodifyDecodeResponse{Status: EncodifyStatus_ENCODIFY_DECODED, Content: []byte(full)}, nil
 		}
-		// a link stays encrypted, so the app adds it as an encrypted subscription and never shows it
-		if resp.Content, err = confenc.HideLink(opened); err != nil {
-			return &EncodifyDecodeResponse{Status: EncodifyStatus_ENCODIFY_NOT_ENCODED}, nil
-		}
-		resp.Locked = true
+		return openedEnvelope(resp, opened), nil
+	}
+	// the app disguised a config encrypted in full without its prefix
+	if full, ok := confenc.RestorePrefix(resp.Content); ok {
+		resp.Content = full
 	}
 	return resp, nil
 }
 
-// bareSealed gives back the prefix of a config encrypted for the app key that was shared without
-// it, when this build opens it.
-func bareSealed(text string) (string, bool) {
-	t := strings.TrimSpace(text)
-	if _, prefixed := confenc.CutPrefix(t); prefixed || len(t) < 44 || strings.ContainsAny(t, " \n:/.{") {
-		return "", false
+// openedEnvelope is resp with what an envelope held.
+func openedEnvelope(resp *EncodifyDecodeResponse, opened []byte) *EncodifyDecodeResponse {
+	// a link stays encrypted, so the app adds it as an encrypted subscription and never shows it
+	content, err := confenc.HideLink(opened)
+	if err != nil {
+		return &EncodifyDecodeResponse{Status: EncodifyStatus_ENCODIFY_NOT_ENCODED}
 	}
-	full := confenc.FullPrefix + t
-	if o, err := confenc.Open([]byte(full), ""); err != nil || o.Protection != confenc.Full {
-		return "", false
-	}
-	return full, true
+	resp.Content, resp.Locked = content, true
+	return resp
 }
 
 func (s *CoreService) ConfigEncrypt(ctx context.Context, in *ConfigEncryptRequest) (*ConfigEncryptResponse, error) {

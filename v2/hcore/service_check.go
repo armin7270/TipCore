@@ -1,7 +1,10 @@
 package hcore
 
 import (
+	"bytes"
 	"context"
+	"crypto/rand"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -302,7 +305,12 @@ func clip(text string, n int) string {
 
 // get fetches link; follow takes the redirects to their end, else the first answer comes back.
 func (c *serviceClient) get(ctx context.Context, link string, follow bool, headers ...string) (*servicePage, error) {
-	request, err := http.NewRequestWithContext(ctx, http.MethodGet, link, nil)
+	return c.fetch(ctx, http.MethodGet, link, nil, follow, headers...)
+}
+
+// fetch sends body to link with method and reads the answer, as a step of the report.
+func (c *serviceClient) fetch(ctx context.Context, method, link string, body io.Reader, follow bool, headers ...string) (*servicePage, error) {
+	request, err := http.NewRequestWithContext(ctx, method, link, body)
 	if err != nil {
 		return nil, err
 	}
@@ -312,7 +320,7 @@ func (c *serviceClient) get(ctx context.Context, link string, follow bool, heade
 	for i := 0; i+1 < len(headers); i += 2 {
 		request.Header.Set(headers[i], headers[i+1])
 	}
-	step := &ServiceCheckStep{Url: link}
+	step := &ServiceCheckStep{Url: link, Method: method}
 	c.addStep(step)
 	start := time.Now()
 	client := &http.Client{Transport: c.transport, Jar: c.jar}
@@ -340,26 +348,26 @@ func (c *serviceClient) get(ctx context.Context, link string, follow bool, heade
 		return fail(err)
 	}
 	defer response.Body.Close()
-	body, err := io.ReadAll(io.LimitReader(response.Body, serviceCheckBodyMax))
-	if err != nil && len(body) == 0 {
+	answer, err := io.ReadAll(io.LimitReader(response.Body, serviceCheckBodyMax))
+	if err != nil && len(answer) == 0 {
 		return fail(err)
 	}
 	step.DurationMs = time.Since(start).Milliseconds()
 	step.Code = int32(response.StatusCode)
 	step.Location = response.Header.Get("Location")
-	step.Size = int64(len(body))
+	step.Size = int64(len(answer))
 	step.ContentType = response.Header.Get("Content-Type")
 	step.Server = response.Header.Get("Server")
 	// a short answer meant to be read, not a page
 	if kind := step.ContentType; strings.Contains(kind, "json") || strings.HasPrefix(kind, "text/plain") {
-		step.Excerpt = clip(string(body), 400)
+		step.Excerpt = clip(string(answer), 400)
 	}
 	return &servicePage{
 		code:     response.StatusCode,
 		location: step.Location,
 		final:    response.Request.URL,
 		header:   response.Header,
-		body:     string(body),
+		body:     string(answer),
 		step:     step,
 	}, nil
 }
@@ -409,10 +417,13 @@ func blocked(region, detail string) serviceVerdict {
 	return serviceVerdict{status: ServiceStatus_SERVICE_STATUS_BLOCKED, region: strings.ToUpper(region), detail: detail}
 }
 
+// challenged is whether Cloudflare asks the browser to prove it is a person.
+func challenged(page *servicePage) bool { return page.header.Get("Cf-Mitigated") == "challenge" }
+
 // refused is the verdict of an answer that turns the address away outright, or that asks the
 // browser to prove it is a person first, which a browser passes and a check cannot.
 func refused(page *servicePage) (serviceVerdict, bool) {
-	if page.header.Get("Cf-Mitigated") == "challenge" {
+	if challenged(page) {
 		page.keep("cf-mitigated: challenge")
 		return serviceVerdict{status: ServiceStatus_SERVICE_STATUS_UNKNOWN, detail: "Cloudflare asks the browser to prove it is a person"}, true
 	}
@@ -480,7 +491,7 @@ var serviceProbes = []serviceProbe{
 		"Opens claude.ai without following its redirect: where Claude is not offered it sends the visitor to anthropic.com/app-unavailable-in-region. Reads the country Cloudflare places the address in from claude.ai/cdn-cgi/trace (loc=).",
 		checkClaude},
 	{"gemini", ServiceCategory_SERVICE_CATEGORY_AI,
-		"Opens gemini.google.com, which must answer without a CAPTCHA (/sorry/), looks up the country of the address the services see (ipquery.io), and finds it in Google's list of countries where the Gemini web app is offered. When the country Google's page is served for (,2,1,200,\"XXX\") is another, it says so: Google often places the exits of VPNs in their users' countries.",
+		"Opens gemini.google.com, which must answer without a CAPTCHA (/sorry/), looks up the country of the address the services see (ipquery.io), and finds it in Google's list of countries where the Gemini web app is offered. When the country Google's page is served for (,2,1,200,\"XXX\") is another, it says so, and when that one is not in the list the result is unknown: Google often places the exits of VPNs in their users' countries, and Gemini works through some of them and not through others.",
 		checkGemini},
 	{"grok", ServiceCategory_SERVICE_CATEGORY_AI,
 		"Opens grok.com and reads the country xAI places the address in from the page (countryCode), and whether the page says Grok is not available there. A Cloudflare challenge means the site wants a browser to prove it is a person.",
@@ -489,10 +500,10 @@ var serviceProbes = []serviceProbe{
 		"Opens copilot.microsoft.com, which must answer, and reads the region Bing, whose services Copilot shares, places the address in (Region:\"XX\" on a Bing search).",
 		checkCopilot},
 	{"antigravity", ServiceCategory_SERVICE_CATEGORY_AI,
-		"Opens antigravity.google, which must answer, looks up the country of the address the services see (ipquery.io), and finds it in Google's list of countries where Antigravity is offered. Antigravity also goes by the country of the Google account, which no check can see.",
+		"Opens antigravity.google, which must answer, looks up the country of the address the services see (ipquery.io), and finds it in Google's list of countries where Antigravity is offered. When Google serves gemini.google.com for a country not in the list, the result is unknown. Antigravity also goes by the country of the Google account, which no check can see.",
 		checkAntigravity},
 	{"notebooklm", ServiceCategory_SERVICE_CATEGORY_AI,
-		"Opens notebooklm.google.com, which must answer without a CAPTCHA (/sorry/), looks up the country of the address the services see (ipquery.io), and finds it in Google's list of countries where NotebookLM is offered, those of the Gemini web app. NotebookLM also goes by the country of the Google account, which no check can see.",
+		"Opens notebooklm.google.com, which must answer without a CAPTCHA (/sorry/), looks up the country of the address the services see (ipquery.io), and finds it in Google's list of countries where NotebookLM is offered, those of the Gemini web app. When Google serves gemini.google.com for a country not in the list, the result is unknown. NotebookLM also goes by the country of the Google account, which no check can see.",
 		checkNotebookLM},
 	{"qwen", ServiceCategory_SERVICE_CATEGORY_AI,
 		"Opens chat.qwen.ai, which must answer without turning the address away or saying Qwen is not available in the region. Qwen publishes no list of countries, so nothing else decides; the country shown is the address's (ipquery.io).",
@@ -500,6 +511,9 @@ var serviceProbes = []serviceProbe{
 	{"meta_ai", ServiceCategory_SERVICE_CATEGORY_AI,
 		"Opens meta.ai, Meta AI with its Muse models, the site of the Meta AI app, which must answer without turning the address away or saying Meta AI is not available in the region; Meta offers it nowhere in the sanctioned countries, Russia and China (by the country of the address, ipquery.io).",
 		checkMetaAI},
+	{"perplexity", ServiceCategory_SERVICE_CATEGORY_AI,
+		"Opens perplexity.ai, which must answer without turning the address away or saying Perplexity is not available in the region. When Cloudflare first asks the browser to prove it is a person, as it does for many addresses of datacenters, Perplexity's own API (/api/auth/session), which needs no account, must answer instead. No list of countries decides; the country shown is the one Cloudflare places the address in (/cdn-cgi/trace, loc=).",
+		checkPerplexity},
 	{"netflix", ServiceCategory_SERVICE_CATEGORY_STREAMING,
 		"Opens a Netflix original (title 81280792), offered wherever Netflix is, and a licensed title (70143836), offered only where Netflix takes the address for a home. The region is in the path Netflix redirects to (/xx/title/). Only the original: originals only.",
 		checkNetflix},
@@ -521,6 +535,12 @@ var serviceProbes = []serviceProbe{
 	{"discord", ServiceCategory_SERVICE_CATEGORY_SOCIAL,
 		"Asks Discord's API where its apps connect (discord.com/api/v10/gateway), which needs no account and must answer with the gateway's address. Discord publishes no list of countries, so nothing else decides; the country shown is the address's (ipquery.io). Voice and video calls go over UDP, which this does not check.",
 		checkDiscord},
+	{"telegram", ServiceCategory_SERVICE_CATEGORY_SOCIAL,
+		"Sends one of Telegram's servers (149.154.167.50), at the address its apps connect to, the first message of every connection (req_pq_multi), which needs no account and which only a Telegram server answers (resPQ with the number sent), and opens t.me, which leads to telegram.org. Both: available; one of them: partly. The country shown is the address's (ipquery.io). Voice and video calls go over UDP, which this does not check.",
+		checkTelegram},
+	{"linkedin", ServiceCategory_SERVICE_CATEGORY_SOCIAL,
+		"Opens www.linkedin.com, which must answer with LinkedIn's own page. LinkedIn turns away addresses it distrusts with a code of its own, HTTP 999. No list of countries decides; the country shown is the address's (ipquery.io). LinkedIn may still ask for a verification when signing in, which no check can see.",
+		checkLinkedIn},
 	{"google_search", ServiceCategory_SERVICE_CATEGORY_IP_REPUTATION,
 		"Searches Google without following its redirect: Google sends an address it takes for a bot to a CAPTCHA (/sorry/) or answers 429.",
 		checkGoogleSearch},
@@ -533,6 +553,9 @@ var serviceProbes = []serviceProbe{
 	{"playstation", ServiceCategory_SERVICE_CATEGORY_IP_REPUTATION,
 		"Opens playstation.com without following its redirect: Sony's CDN turns away addresses it distrusts (HTTP 403, Access Denied), and sends the others to the site of their country (/xx-yy/). PlayStation Network is not offered in Russia, Belarus and the sanctioned countries.",
 		checkPlayStation},
+	{"aws", ServiceCategory_SERVICE_CATEGORY_IP_REPUTATION,
+		"Opens aws.amazon.com, and the AWS console (console.aws.amazon.com), which sends a visitor with no account to its sign-in page (signin.aws.amazon.com). Both: available; one of them: partly. The country shown is the address's (ipquery.io). AWS also goes by the country and the payment card of the account, which no check can see.",
+		checkAWS},
 	{"ip_type", ServiceCategory_SERVICE_CATEGORY_IP_REPUTATION,
 		"Asks ipquery.io (api.ipquery.io) where the address the services see is, and whether it belongs to a datacenter, a VPN, a proxy or Tor, which is what makes sites turn it away, with its risk score and network. Cloudflare tells the country when ipquery.io does not answer.",
 		checkIPType},
@@ -635,9 +658,10 @@ func (c *serviceClient) googlePage(ctx context.Context) (*servicePage, error) {
 }
 
 // checkGemini opens Gemini, and goes by the country of the address the services see and Google's
-// list of where Gemini is offered. The country Google's own page is served for is not what decides:
-// Google often places the exits of VPNs in the countries their users come from, while Gemini works
-// there.
+// list of where Gemini is offered. The country Google's own page is served for cannot decide alone:
+// Google often places the exits of VPNs in the countries their users come from, and Gemini works
+// through some of them (a French exit taken for Iran) and not through others (hiddify-core#279, a
+// German one taken for Russia).
 func checkGemini(ctx context.Context, c *serviceClient) serviceVerdict {
 	page, err := c.googlePage(ctx)
 	if err != nil {
@@ -661,7 +685,8 @@ func geminiVerdict(page *servicePage, address *ServiceCheckAddress, err error) s
 }
 
 // byAddress is available where the service lists the country of address, blocked elsewhere, with
-// the country Google's page is served for when it is another.
+// the country Google's page is served for when it is another. When the service does not list that
+// one, the two contradict each other and nothing seen here tells which the service goes by: unknown.
 func byAddress(google *servicePage, address *ServiceCheckAddress, err error, offered map[string]bool) serviceVerdict {
 	if address == nil || address.CountryCode == "" {
 		if err == nil {
@@ -673,6 +698,9 @@ func byAddress(google *servicePage, address *ServiceCheckAddress, err error, off
 	if verdict.status == ServiceStatus_SERVICE_STATUS_AVAILABLE {
 		if region := googleRegion(google); region != "" && region != address.CountryCode {
 			verdict.detail = "Google places the address in " + region
+			if !offered[region] {
+				verdict.status = ServiceStatus_SERVICE_STATUS_UNKNOWN
+			}
 		}
 	}
 	return verdict
@@ -704,7 +732,7 @@ func googleAppVerdict(site, google *servicePage, googleErr error, address *Servi
 		return unexpected(site)
 	}
 	if googleErr != nil {
-		// only the note on Google's own country is missing
+		// the address's country decides alone
 		google = &servicePage{}
 	}
 	return byAddress(google, address, err, offered)
@@ -759,6 +787,91 @@ func qwenVerdict(page *servicePage, address *ServiceCheckAddress) serviceVerdict
 		return available(region)
 	}
 	return unexpected(page)
+}
+
+// perplexitySite is Perplexity's site, which its API is on too.
+const perplexitySite = "https://www.perplexity.ai/"
+
+// checkPerplexity opens Perplexity's site. Cloudflare challenges the browser there for many
+// addresses of datacenters, which tells nothing of Perplexity itself: the check then asks the API
+// that tells the site who is signed in, which Cloudflare does not challenge and which answers {}
+// without an account.
+func checkPerplexity(ctx context.Context, c *serviceClient) serviceVerdict {
+	page, err := c.get(ctx, perplexitySite, true)
+	if err != nil {
+		return failed(err)
+	}
+	var session *servicePage
+	if challenged(page) {
+		// without an answer the challenge is all that is known; the request's step tells the error
+		session, _ = c.get(ctx, perplexitySite+"api/auth/session", false, "Accept", "application/json")
+	}
+	// the country is only shown, it decides nothing
+	region, _ := cloudflareTrace(ctx, c, "www.perplexity.ai")
+	return perplexityVerdict(page, session, region)
+}
+
+// perplexityVerdict goes by the site's page, or, where Cloudflare challenged it, by session, the
+// API's answer, which is nil when there is none.
+func perplexityVerdict(page, session *servicePage, region string) serviceVerdict {
+	verdict, ok := refused(page)
+	if challenged(page) && session != nil {
+		if session.code == http.StatusOK && json.Valid([]byte(session.body)) {
+			session.keep(session.body)
+			// Perplexity serves the address; the detail still tells that a browser meets the challenge
+			verdict.status = ServiceStatus_SERVICE_STATUS_AVAILABLE
+		} else if refusal, refusedToo := refused(session); refusedToo {
+			verdict = refusal
+		}
+	}
+	switch {
+	case ok:
+		verdict.region = region
+		return verdict
+	case page.matches(serviceUnavailable, page.body):
+		return blocked(region, "not offered in this region")
+	case page.code == http.StatusOK:
+		return available(region)
+	}
+	return unexpected(page)
+}
+
+// linkedInRefusal is the code LinkedIn turns away with, one of its own and in no standard.
+const linkedInRefusal = 999
+
+// linkedInHost is LinkedIn's site, in any country (nl.linkedin.com).
+var linkedInHost = regexp.MustCompile(`(?i)^(?:[a-z0-9-]+\.)*linkedin\.com$`)
+
+// linkedInTitle is the title of LinkedIn's own pages, in any language; a browser check or a
+// filter's page, which answer with HTTP 200 too, have another.
+var linkedInTitle = regexp.MustCompile(`(?i)<title[^>]*>[^<]*LinkedIn[^<]*</title>`)
+
+// checkLinkedIn opens LinkedIn's site, which must answer. It asks www.linkedin.com:
+// linkedin.com answers with a CAPTCHA where www opens. The country, the address's, is only shown.
+func checkLinkedIn(ctx context.Context, c *serviceClient) serviceVerdict {
+	page, err := c.get(ctx, "https://www.linkedin.com/", true)
+	if err != nil {
+		return failed(err)
+	}
+	address, _ := c.exitAddress(ctx)
+	return linkedInVerdict(page, address)
+}
+
+func linkedInVerdict(page *servicePage, address *ServiceCheckAddress) serviceVerdict {
+	verdict, ok := refused(page)
+	switch {
+	case ok:
+	case page.code == linkedInRefusal:
+		verdict = blocked("", fmt.Sprintf("refused (HTTP %d)", page.code))
+	case page.code == http.StatusOK && linkedInHost.MatchString(page.final.Hostname()) && page.matches(linkedInTitle, page.body):
+		verdict = available("")
+	default:
+		verdict = unexpected(page)
+	}
+	if address != nil {
+		verdict.region = strings.ToUpper(address.CountryCode)
+	}
+	return verdict
 }
 
 var (
@@ -1117,6 +1230,99 @@ func discordVerdict(page *servicePage, address *ServiceCheckAddress) serviceVerd
 	return verdict
 }
 
+// where Telegram is asked; tests point them elsewhere.
+var (
+	// telegramServer is a production server of Telegram's datacenter 2, which its apps have built in.
+	// They connect to addresses like it, not to telegram.org, so a site that opens does not prove that
+	// they connect. The servers take their messages over plain HTTP too, on the same port: the message
+	// sent here is public, and holds nothing of the user.
+	// https://core.telegram.org/mtproto/transports#http
+	telegramServer = "http://149.154.167.50:443/api"
+	// telegramSite sends the visitor to telegram.org
+	telegramSite = "https://t.me/"
+)
+
+// the message that begins the exchange of keys with a Telegram server, and its answer:
+// https://core.telegram.org/mtproto/auth_key
+const (
+	telegramReqPQ = 0xbe7e8ef1 // req_pq_multi nonce:int128 = ResPQ
+	telegramResPQ = 0x05162463 // resPQ nonce:int128 server_nonce:int128 ...
+)
+
+// telegramNonce is the random number a message carries and its answer returns.
+type telegramNonce [16]byte
+
+// telegramHello is req_pq_multi in an unencrypted message: no key (8 bytes), the message's id, which
+// is the time (8), the length of what follows (4), then the constructor and the nonce.
+func telegramHello(nonce telegramNonce, now time.Time) []byte {
+	message := binary.LittleEndian.AppendUint64(nil, 0)
+	message = binary.LittleEndian.AppendUint64(message, uint64(now.Unix())<<32)
+	message = binary.LittleEndian.AppendUint32(message, uint32(4+len(nonce)))
+	message = binary.LittleEndian.AppendUint32(message, telegramReqPQ)
+	return append(message, nonce[:]...)
+}
+
+// telegramAnswers is whether page is a Telegram server's answer to the message with nonce.
+func telegramAnswers(page *servicePage, nonce telegramNonce) bool {
+	const head = 8 + 8 + 4
+	body := page.body
+	if page.code != http.StatusOK || len(body) < head+4+len(nonce) ||
+		binary.LittleEndian.Uint32([]byte(body[head:head+4])) != telegramResPQ ||
+		body[head+4:head+4+len(nonce)] != string(nonce[:]) {
+		return false
+	}
+	// the answer is binary: its name is what the report shows
+	page.keep("resPQ")
+	return true
+}
+
+// checkTelegram asks a Telegram server, opens Telegram's site and looks up the address at once: each
+// has the whole time of the check. A network that drops the packets of one of them takes all of it,
+// and the address, which the checks of a run share, must not be looked up with no time left.
+func checkTelegram(ctx context.Context, c *serviceClient) serviceVerdict {
+	var nonce telegramNonce
+	_, _ = rand.Read(nonce[:])
+	var (
+		wait    sync.WaitGroup
+		site    *servicePage
+		siteErr error
+		address *ServiceCheckAddress
+	)
+	wait.Go(func() { site, siteErr = c.get(ctx, telegramSite, true) })
+	wait.Go(func() { address, _ = c.exitAddress(ctx) })
+	server, serverErr := c.fetch(ctx, http.MethodPost, telegramServer, bytes.NewReader(telegramHello(nonce, time.Now())), false,
+		"Content-Type", "application/octet-stream", "Accept", "*/*")
+	wait.Wait()
+	return telegramVerdict(server, serverErr, nonce, site, siteErr, address)
+}
+
+func telegramVerdict(server *servicePage, serverErr error, nonce telegramNonce, site *servicePage, siteErr error, address *ServiceCheckAddress) (verdict serviceVerdict) {
+	connects := serverErr == nil && telegramAnswers(server, nonce)
+	opens := siteErr == nil && site.code == http.StatusOK && site.has("<title>Telegram")
+	switch {
+	case connects && opens:
+		verdict = available("")
+	case connects:
+		verdict = serviceVerdict{status: ServiceStatus_SERVICE_STATUS_PARTIAL, detail: "the apps connect, but t.me does not open"}
+	case opens:
+		verdict = serviceVerdict{status: ServiceStatus_SERVICE_STATUS_PARTIAL, detail: "t.me opens, but Telegram's server does not answer the apps"}
+	case serverErr == nil:
+		verdict = unexpected(server)
+	case siteErr == nil:
+		refusal, ok := refused(site)
+		if !ok {
+			refusal = unexpected(site)
+		}
+		verdict = refusal
+	default:
+		return failed(serverErr)
+	}
+	if address != nil {
+		verdict.region = strings.ToUpper(address.CountryCode)
+	}
+	return verdict
+}
+
 // checkGoogleSearch searches, as Google sends an address it takes for a bot to a CAPTCHA.
 func checkGoogleSearch(ctx context.Context, c *serviceClient) serviceVerdict {
 	page, err := c.get(ctx, "https://www.google.com/search?q=hiddify", false, "Cookie", "SOCS=CAI")
@@ -1227,6 +1433,80 @@ var (
 	ipqueryURL      = "https://api.ipquery.io/?format=json"
 	addressTraceURL = "https://www.cloudflare.com/cdn-cgi/trace"
 )
+
+// where AWS is asked; tests point them elsewhere.
+var (
+	awsSite = "https://aws.amazon.com/"
+	// awsConsole answers a visitor first with a page whose script adds hashArgs, the part of the
+	// address after #, and loads it again; asked with it (an empty one, "#"), it sends a visitor who
+	// is not signed in on to the sign-in page.
+	awsConsole = "https://console.aws.amazon.com/console/home?hashArgs=%23"
+)
+
+// awsTitle is the title of AWS's own pages; an error page of its CDN or a filter's page has another.
+var awsTitle = regexp.MustCompile(`(?i)<title[^>]*>[^<]*(?:Amazon Web Services|\bAWS\b)[^<]*</title>`)
+
+// awsSignIn is the host of the console's sign-in page, in any AWS region (us-east-2.signin.…).
+var awsSignIn = regexp.MustCompile(`(?i)^(?:[a-z0-9-]+\.)?signin\.aws\.amazon\.com$`)
+
+// checkAWS opens AWS's site and its console, and looks up the address at once: each has the whole
+// time of the check, as in checkTelegram.
+func checkAWS(ctx context.Context, c *serviceClient) serviceVerdict {
+	var (
+		wait       sync.WaitGroup
+		console    *servicePage
+		consoleErr error
+		address    *ServiceCheckAddress
+	)
+	wait.Go(func() { console, consoleErr = c.get(ctx, awsConsole, true) })
+	wait.Go(func() { address, _ = c.exitAddress(ctx) })
+	site, siteErr := c.get(ctx, awsSite, true)
+	wait.Wait()
+	return awsVerdict(site, siteErr, console, consoleErr, address)
+}
+
+func awsVerdict(site *servicePage, siteErr error, console *servicePage, consoleErr error, address *ServiceCheckAddress) (verdict serviceVerdict) {
+	opens := siteErr == nil && site.code == http.StatusOK && site.matches(awsTitle, site.body)
+	// the sign-in page sends a request it does not take to aws.amazon.com, whose title is AWS's too:
+	// the host tells them apart
+	signsIn := consoleErr == nil && console.code == http.StatusOK && awsSignIn.MatchString(console.final.Hostname()) &&
+		console.matches(awsTitle, console.body)
+	switch {
+	case opens && signsIn:
+		verdict = available("")
+	case opens:
+		verdict = serviceVerdict{status: ServiceStatus_SERVICE_STATUS_PARTIAL, detail: "aws.amazon.com opens, but the console's sign-in page does not"}
+	case signsIn:
+		verdict = serviceVerdict{status: ServiceStatus_SERVICE_STATUS_PARTIAL, detail: "the console's sign-in page opens, but aws.amazon.com does not"}
+	case siteErr != nil && consoleErr != nil:
+		return failed(siteErr)
+	default:
+		verdict = awsRefusal(site, siteErr, console, consoleErr)
+	}
+	if address != nil {
+		verdict.region = strings.ToUpper(address.CountryCode)
+	}
+	return verdict
+}
+
+// awsRefusal is the verdict when neither page opened and at least one answered: a refusal by either
+// tells more than an answer the check cannot read.
+func awsRefusal(site *servicePage, siteErr error, console *servicePage, consoleErr error) serviceVerdict {
+	var answered *servicePage
+	if consoleErr == nil {
+		if verdict, ok := refused(console); ok {
+			return verdict
+		}
+		answered = console
+	}
+	if siteErr == nil {
+		if verdict, ok := refused(site); ok {
+			return verdict
+		}
+		answered = site
+	}
+	return unexpected(answered)
+}
 
 // exitAddress is the address the services see, looked up once a run: ipquery.io, or the country
 // Cloudflare places it in when ipquery.io does not answer. Each check gets its own copy of the

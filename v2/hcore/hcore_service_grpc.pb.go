@@ -69,6 +69,9 @@ const (
 	Core_AppControl_FullMethodName              = "/hcore.Core/AppControl"
 	Core_GetCoreVersion_FullMethodName          = "/hcore.Core/GetCoreVersion"
 	Core_DisableEgressForwarding_FullMethodName = "/hcore.Core/DisableEgressForwarding"
+	Core_AnswerAuthChallenge_FullMethodName     = "/hcore.Core/AnswerAuthChallenge"
+	Core_SignInProxy_FullMethodName             = "/hcore.Core/SignInProxy"
+	Core_TagInProfile_FullMethodName            = "/hcore.Core/TagInProfile"
 )
 
 // CoreClient is the client API for Core service.
@@ -195,6 +198,18 @@ type CoreClient interface {
 	// app calls it only when the user asks. Needs the administrator rights a VPN core has. A failure is
 	// a response with code FAILED, not a gRPC error.
 	DisableEgressForwarding(ctx context.Context, in *hcommon.Empty, opts ...grpc.CallOption) (*hcommon.Response, error)
+	// Answers the form the VPN server of a proxy waits with (OutboundInfo.auth_challenge). The outcome
+	// comes with the outbounds info: the proxy connects, or shows the next form. A failure, such as a
+	// form the server no longer waits for, is a response with code FAILED, not a gRPC error.
+	AnswerAuthChallenge(ctx context.Context, in *AnswerAuthChallengeRequest, opts ...grpc.CallOption) (*hcommon.Response, error)
+	// Opens an HTTP proxy on 127.0.0.1 for the page of AuthChallenge.browser, for as long as the call is open. The
+	// page takes the way of the VPN's own login: without it, it would go into the VPN that waits for it.
+	SignInProxy(ctx context.Context, in *SignInProxyRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[SignInProxyInfo], error)
+	// Tells the tag a running proxy has in its profile as saved, to share or edit it: a proxy keeps the tag
+	// it runs with when an update of the profile renames or renumbers it. For a proxy a chain hop
+	// took from another profile, that profile's content is given. A proxy
+	// not found is a response with its error set, not a gRPC error.
+	TagInProfile(ctx context.Context, in *TagInProfileRequest, opts ...grpc.CallOption) (*TagInProfileResponse, error)
 }
 
 type coreClient struct {
@@ -803,6 +818,45 @@ func (c *coreClient) DisableEgressForwarding(ctx context.Context, in *hcommon.Em
 	return out, nil
 }
 
+func (c *coreClient) AnswerAuthChallenge(ctx context.Context, in *AnswerAuthChallengeRequest, opts ...grpc.CallOption) (*hcommon.Response, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(hcommon.Response)
+	err := c.cc.Invoke(ctx, Core_AnswerAuthChallenge_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *coreClient) SignInProxy(ctx context.Context, in *SignInProxyRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[SignInProxyInfo], error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	stream, err := c.cc.NewStream(ctx, &Core_ServiceDesc.Streams[12], Core_SignInProxy_FullMethodName, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	x := &grpc.GenericClientStream[SignInProxyRequest, SignInProxyInfo]{ClientStream: stream}
+	if err := x.ClientStream.SendMsg(in); err != nil {
+		return nil, err
+	}
+	if err := x.ClientStream.CloseSend(); err != nil {
+		return nil, err
+	}
+	return x, nil
+}
+
+// This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
+type Core_SignInProxyClient = grpc.ServerStreamingClient[SignInProxyInfo]
+
+func (c *coreClient) TagInProfile(ctx context.Context, in *TagInProfileRequest, opts ...grpc.CallOption) (*TagInProfileResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(TagInProfileResponse)
+	err := c.cc.Invoke(ctx, Core_TagInProfile_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // CoreServer is the server API for Core service.
 // All implementations must embed UnimplementedCoreServer
 // for forward compatibility.
@@ -927,6 +981,18 @@ type CoreServer interface {
 	// app calls it only when the user asks. Needs the administrator rights a VPN core has. A failure is
 	// a response with code FAILED, not a gRPC error.
 	DisableEgressForwarding(context.Context, *hcommon.Empty) (*hcommon.Response, error)
+	// Answers the form the VPN server of a proxy waits with (OutboundInfo.auth_challenge). The outcome
+	// comes with the outbounds info: the proxy connects, or shows the next form. A failure, such as a
+	// form the server no longer waits for, is a response with code FAILED, not a gRPC error.
+	AnswerAuthChallenge(context.Context, *AnswerAuthChallengeRequest) (*hcommon.Response, error)
+	// Opens an HTTP proxy on 127.0.0.1 for the page of AuthChallenge.browser, for as long as the call is open. The
+	// page takes the way of the VPN's own login: without it, it would go into the VPN that waits for it.
+	SignInProxy(*SignInProxyRequest, grpc.ServerStreamingServer[SignInProxyInfo]) error
+	// Tells the tag a running proxy has in its profile as saved, to share or edit it: a proxy keeps the tag
+	// it runs with when an update of the profile renames or renumbers it. For a proxy a chain hop
+	// took from another profile, that profile's content is given. A proxy
+	// not found is a response with its error set, not a gRPC error.
+	TagInProfile(context.Context, *TagInProfileRequest) (*TagInProfileResponse, error)
 	mustEmbedUnimplementedCoreServer()
 }
 
@@ -1083,6 +1149,15 @@ func (UnimplementedCoreServer) GetCoreVersion(context.Context, *hcommon.Empty) (
 }
 func (UnimplementedCoreServer) DisableEgressForwarding(context.Context, *hcommon.Empty) (*hcommon.Response, error) {
 	return nil, status.Errorf(codes.Unimplemented, "method DisableEgressForwarding not implemented")
+}
+func (UnimplementedCoreServer) AnswerAuthChallenge(context.Context, *AnswerAuthChallengeRequest) (*hcommon.Response, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method AnswerAuthChallenge not implemented")
+}
+func (UnimplementedCoreServer) SignInProxy(*SignInProxyRequest, grpc.ServerStreamingServer[SignInProxyInfo]) error {
+	return status.Errorf(codes.Unimplemented, "method SignInProxy not implemented")
+}
+func (UnimplementedCoreServer) TagInProfile(context.Context, *TagInProfileRequest) (*TagInProfileResponse, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method TagInProfile not implemented")
 }
 func (UnimplementedCoreServer) mustEmbedUnimplementedCoreServer() {}
 func (UnimplementedCoreServer) testEmbeddedByValue()              {}
@@ -1903,6 +1978,53 @@ func _Core_DisableEgressForwarding_Handler(srv interface{}, ctx context.Context,
 	return interceptor(ctx, in, info, handler)
 }
 
+func _Core_AnswerAuthChallenge_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(AnswerAuthChallengeRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(CoreServer).AnswerAuthChallenge(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Core_AnswerAuthChallenge_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(CoreServer).AnswerAuthChallenge(ctx, req.(*AnswerAuthChallengeRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _Core_SignInProxy_Handler(srv interface{}, stream grpc.ServerStream) error {
+	m := new(SignInProxyRequest)
+	if err := stream.RecvMsg(m); err != nil {
+		return err
+	}
+	return srv.(CoreServer).SignInProxy(m, &grpc.GenericServerStream[SignInProxyRequest, SignInProxyInfo]{ServerStream: stream})
+}
+
+// This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
+type Core_SignInProxyServer = grpc.ServerStreamingServer[SignInProxyInfo]
+
+func _Core_TagInProfile_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(TagInProfileRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(CoreServer).TagInProfile(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Core_TagInProfile_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(CoreServer).TagInProfile(ctx, req.(*TagInProfileRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 // Core_ServiceDesc is the grpc.ServiceDesc for Core service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -2058,6 +2180,14 @@ var Core_ServiceDesc = grpc.ServiceDesc{
 			MethodName: "DisableEgressForwarding",
 			Handler:    _Core_DisableEgressForwarding_Handler,
 		},
+		{
+			MethodName: "AnswerAuthChallenge",
+			Handler:    _Core_AnswerAuthChallenge_Handler,
+		},
+		{
+			MethodName: "TagInProfile",
+			Handler:    _Core_TagInProfile_Handler,
+		},
 	},
 	Streams: []grpc.StreamDesc{
 		{
@@ -2118,6 +2248,11 @@ var Core_ServiceDesc = grpc.ServiceDesc{
 		{
 			StreamName:    "AppControlListener",
 			Handler:       _Core_AppControlListener_Handler,
+			ServerStreams: true,
+		},
+		{
+			StreamName:    "SignInProxy",
+			Handler:       _Core_SignInProxy_Handler,
 			ServerStreams: true,
 		},
 	},

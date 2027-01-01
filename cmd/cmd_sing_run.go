@@ -19,6 +19,7 @@ import (
 	E "github.com/sagernet/sing/common/exceptions"
 	"github.com/sagernet/sing/common/json"
 	"github.com/sagernet/sing/common/json/badjson"
+	"github.com/sagernet/sing/service"
 
 	"github.com/spf13/cobra"
 )
@@ -44,6 +45,40 @@ func init() {
 	mainCommand.AddCommand(commandRun)
 	commandRun.Flags().StringArrayVarP(&configPaths, "config", "c", nil, "set configuration file path")
 	commandRun.Flags().StringArrayVarP(&configDirectories, "config-directory", "C", nil, "set configuration directory path")
+	commandRun.Flags().StringVar(&runStateFile, "state-file", "", "write to this file (JSON) how often the service started, applied a config on SIGHUP without a restart, and refused one")
+}
+
+var runStateFile string
+
+// runState is for the program that sends SIGHUP: exactly one of the numbers goes up for each signal that was handled.
+type runState struct {
+	// Starts of the service in this process. One more after a SIGHUP: every connection was cut.
+	Starts int `json:"starts"`
+	// Reloads that cut nothing except what is gone from the config.
+	Reloads int `json:"reloads"`
+	// Refused configs. The one before them still runs.
+	Refused int `json:"refused"`
+	// Error says why the last config was refused, or why it needed a restart.
+	Error string `json:"error,omitempty"`
+}
+
+var state runState
+
+// save replaces the file in one step, so a reader never sees a half of it.
+func (s runState) save() {
+	if runStateFile == "" {
+		return
+	}
+	content, err := json.Marshal(s)
+	if err == nil {
+		err = os.WriteFile(runStateFile+".new", content, 0o640)
+	}
+	if err == nil {
+		err = os.Rename(runStateFile+".new", runStateFile)
+	}
+	if err != nil {
+		log.Error(E.Cause(err, "write the state file"))
+	}
 }
 
 type OptionsEntry struct {
@@ -130,10 +165,11 @@ func readConfigAndMerge() (option.Options, error) {
 	return mergedOptions, nil
 }
 
-func create() (*box.Box, context.CancelFunc, error) {
+// readRunOptions is the config as srun runs it.
+func readRunOptions() (option.Options, error) {
 	options, err := readConfigAndMerge()
 	if err != nil {
-		return nil, nil, err
+		return option.Options{}, err
 	}
 	if disableColor {
 		if options.Log == nil {
@@ -141,7 +177,16 @@ func create() (*box.Box, context.CancelFunc, error) {
 		}
 		options.Log.DisableColor = true
 	}
-	ctx, cancel := context.WithCancel(globalCtx)
+	return options, nil
+}
+
+func create() (*box.Box, context.CancelFunc, error) {
+	options, err := readRunOptions()
+	if err != nil {
+		return nil, nil, err
+	}
+	// Its own services: check makes a second instance while this one starts or runs.
+	ctx, cancel := context.WithCancel(service.ExtendContext(globalCtx))
 	instance, err := box.New(box.Options{
 		Context: ctx,
 		Options: options,
@@ -150,67 +195,109 @@ func create() (*box.Box, context.CancelFunc, error) {
 		cancel()
 		return nil, nil, E.Cause(err, "create service")
 	}
-
-	osSignals := make(chan os.Signal, 1)
-	signal.Notify(osSignals, os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
-	defer func() {
-		signal.Stop(osSignals)
-		close(osSignals)
-	}()
-	startCtx, finishStart := context.WithCancel(context.Background())
-	go func() {
-		_, loaded := <-osSignals
-		if loaded {
-			cancel()
-			closeMonitor(startCtx)
-		}
-	}()
-	err = instance.Start()
-	finishStart()
-	if err != nil {
-		cancel()
-		return nil, nil, E.Cause(err, "start service")
-	}
 	return instance, cancel, nil
 }
 
 func run() error {
-	osSignals := make(chan os.Signal, 1)
-	signal.Notify(osSignals, os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
-	defer signal.Stop(osSignals)
+	// Two channels: a reload that waits must not take the place of the signal to stop.
+	stopSignals := make(chan os.Signal, 1)
+	signal.Notify(stopSignals, os.Interrupt, syscall.SIGTERM)
+	defer signal.Stop(stopSignals)
+	reloadSignals := make(chan os.Signal, 1)
+	signal.Notify(reloadSignals, syscall.SIGHUP)
+	defer signal.Stop(reloadSignals)
 	for {
+		select {
+		case <-reloadSignals: // the config is read now anyway
+		default:
+		}
 		instance, cancel, err := create()
 		if err != nil {
 			return err
 		}
-		runtimeDebug.FreeOSMemory()
-		for {
-			osSignal := <-osSignals
-			if osSignal == syscall.SIGHUP {
-				err = check()
-				if err != nil {
-					log.Error(E.Cause(err, "reload service"))
-					continue
-				}
-			}
-			cancel()
-			closeCtx, closed := context.WithCancel(context.Background())
-			go closeMonitor(closeCtx)
-			err = instance.Close()
-			closed()
-			if osSignal != syscall.SIGHUP {
-				if err != nil {
-					log.Error(E.Cause(err, "sing-box did not closed properly"))
-				}
-				return nil
-			}
-			break
+		reload, err := serve(instance, cancel, stopSignals, reloadSignals)
+		if err != nil || !reload {
+			return err
 		}
 	}
 }
 
+// hotReload applies the config to the running instance, so the connections of everything that did not change stay.
+// It returns false when this change needs a restart.
+func hotReload(instance *box.Box) bool {
+	options, err := readRunOptions()
+	if err == nil {
+		err = instance.HotReload(globalCtx, &options)
+	}
+	if err != nil {
+		log.Info("restarting: ", err)
+		state.Error = err.Error()
+		return false
+	}
+	state.Reloads++
+	state.Error = ""
+	state.save()
+	log.Info("config reloaded without a restart")
+	return true
+}
+
+// serve starts instance and runs it until it is told to stop or to reload, also while it starts: a start that takes long
+// is given up for the new config. One that does not end within C.StopTimeout after that ends the program (closeMonitor).
+func serve(instance *box.Box, cancel context.CancelFunc, stopSignals <-chan os.Signal, reloadSignals <-chan os.Signal) (reload bool, err error) {
+	defer cancel()
+	started := make(chan error, 1)
+	go func() { started <- instance.Start() }() // it closes the instance when it fails
+	starting := true
+	for !reload {
+		select {
+		case err = <-started:
+			starting = false
+			if err != nil {
+				select {
+				case <-reloadSignals: // a newer config may be the one that works
+					log.Error(E.Cause(err, "start service"))
+					return true, nil
+				default:
+					return false, E.Cause(err, "start service")
+				}
+			}
+			runtimeDebug.FreeOSMemory()
+			state.Starts++
+			state.save()
+			continue
+		case <-reloadSignals:
+			err = check(false)
+			if err != nil {
+				log.Error(E.Cause(err, "reload service"))
+				state.Refused++
+				state.Error = err.Error()
+				state.save()
+				continue
+			}
+			if !starting && hotReload(instance) {
+				continue
+			}
+			reload = true
+		case <-stopSignals:
+		}
+		break
+	}
+	cancel()
+	closeCtx, closed := context.WithCancel(context.Background())
+	defer closed()
+	go closeMonitor(closeCtx)
+	if starting && <-started != nil {
+		return reload, nil
+	}
+	err = instance.Close()
+	if err != nil && !reload {
+		log.Error(E.Cause(err, "sing-box did not closed properly"))
+	}
+	return reload, nil
+}
+
 func closeMonitor(ctx context.Context) {
-	time.Sleep(C.FatalStopTimeout)
+	time.Sleep(C.StopTimeout)
 	select {
 	case <-ctx.Done():
 		return

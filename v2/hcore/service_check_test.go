@@ -2,7 +2,9 @@ package hcore
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -10,6 +12,7 @@ import (
 	"os"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
@@ -17,7 +20,7 @@ import (
 
 // at is an address in country.
 func at(country string) *ServiceCheckAddress {
-	return &ServiceCheckAddress{Ip: "62.210.91.10", CountryCode: country, Source: ipquerySource}
+	return &ServiceCheckAddress{Ip: "203.0.113.10", CountryCode: country, Source: ipquerySource}
 }
 
 func page(code int, body string) *servicePage {
@@ -49,8 +52,12 @@ func TestServiceVerdicts(t *testing.T) {
 		{"claude by trace", claudeVerdict("US", nil, page(403, "challenge"), nil), available, "US"},
 		// the page's flag 45631641 is false in France too, where Gemini is offered: only the country counts
 		{"gemini offered", geminiVerdict(page(200, `\"45631641\":false ,2,1,200,"FRA"`), at("FR"), nil), available, "FR"},
-		// Google serves a French exit its page for Iran, while Gemini works there
-		{"gemini by the address, not Google's guess", geminiVerdict(page(200, `,2,1,200,"IRN"`), at("FR"), nil), available, "FR"},
+		// Gemini worked through a French exit Google takes for Iran, and not through a German one it
+		// takes for Russia (hiddify-core#279): neither is proven
+		{"gemini google elsewhere, not offered", geminiVerdict(page(200, `,2,1,200,"RUS"`), at("DE"), nil), unknown, "DE"},
+		{"gemini google elsewhere, offered", geminiVerdict(page(200, `,2,1,200,"FRA"`), at("DE"), nil), available, "DE"},
+		{"gemini google tells no country", geminiVerdict(page(200, ""), at("DE"), nil), available, "DE"},
+		{"gemini address not offered, google elsewhere", geminiVerdict(page(200, `,2,1,200,"FRA"`), at("IR"), nil), blocked, "IR"},
 		{"gemini hong kong", geminiVerdict(page(200, ""), at("HK"), nil), available, "HK"},
 		{"gemini not offered", geminiVerdict(page(200, `,2,1,200,"IRN"`), at("IR"), nil), blocked, "IR"},
 		{"gemini china", geminiVerdict(page(200, ""), at("CN"), nil), blocked, "CN"},
@@ -62,7 +69,7 @@ func TestServiceVerdicts(t *testing.T) {
 		{"grok challenge", grokVerdict(&servicePage{code: 403, header: http.Header{"Cf-Mitigated": {"challenge"}}}), unknown, ""},
 		{"grok changed", grokVerdict(page(200, "<html>")), unknown, ""},
 		{"antigravity", antigravityVerdict(page(200, ""), page(200, `,2,1,200,"DEU"`), nil, at("DE"), nil), available, "DE"},
-		{"antigravity by the address, not Google's guess", antigravityVerdict(page(200, ""), page(200, `,2,1,200,"IRN"`), nil, at("FR"), nil), available, "FR"},
+		{"antigravity google elsewhere, not offered", antigravityVerdict(page(200, ""), page(200, `,2,1,200,"IRN"`), nil, at("FR"), nil), unknown, "FR"},
 		{"antigravity moldova", antigravityVerdict(page(200, ""), page(200, ""), nil, at("MD"), nil), blocked, "MD"},
 		{"antigravity iran", antigravityVerdict(page(200, ""), page(200, ""), nil, at("IR"), nil), blocked, "IR"},
 		{"antigravity site refused", antigravityVerdict(page(403, ""), page(200, ""), nil, at("DE"), nil), blocked, ""},
@@ -107,6 +114,7 @@ func TestServiceVerdicts(t *testing.T) {
 		{"discord rate limited", discordVerdict(page(429, `error code: 1015`), at("DE")), unknown, "DE"},
 		{"discord challenge", discordVerdict(&servicePage{code: 403, header: http.Header{"Cf-Mitigated": {"challenge"}}}, at("DE")), unknown, "DE"},
 		{"notebooklm", notebookLMVerdict(page(200, ""), page(200, `,2,1,200,"DEU"`), nil, at("DE"), nil), available, "DE"},
+		{"notebooklm google elsewhere, not offered", notebookLMVerdict(page(200, ""), page(200, `,2,1,200,"RUS"`), nil, at("DE"), nil), unknown, "DE"},
 		// hiddify-core#219: an exit in Russia
 		{"notebooklm russia", notebookLMVerdict(page(200, ""), page(200, ""), nil, at("RU"), nil), blocked, "RU"},
 		{"notebooklm captcha", notebookLMVerdict(&servicePage{code: 302, location: "https://www.google.com/sorry/index"}, page(200, ""), nil, at("DE"), nil), blocked, ""},
@@ -118,6 +126,18 @@ func TestServiceVerdicts(t *testing.T) {
 		{"qwen refused", qwenVerdict(page(403, ""), at("IR")), blocked, "IR"},
 		{"qwen challenge", qwenVerdict(&servicePage{code: 403, header: http.Header{"Cf-Mitigated": {"challenge"}}}, at("DE")), unknown, "DE"},
 		{"qwen error", qwenVerdict(page(502, ""), at("DE")), unknown, ""},
+		{"perplexity", perplexityVerdict(page(200, "<html>"), nil, "DE"), available, "DE"},
+		{"perplexity country unknown", perplexityVerdict(page(200, "<html>"), nil, ""), available, ""},
+		{"perplexity not offered", perplexityVerdict(page(200, "Perplexity is not available in your region"), nil, "XY"), blocked, "XY"},
+		{"perplexity refused", perplexityVerdict(page(403, ""), nil, "DE"), blocked, "DE"},
+		{"perplexity legal", perplexityVerdict(page(451, ""), nil, "DE"), blocked, "DE"},
+		{"perplexity error", perplexityVerdict(page(502, ""), nil, "DE"), unknown, ""},
+		{"perplexity challenge, the API answers", perplexityVerdict(&servicePage{code: 403, header: http.Header{"Cf-Mitigated": {"challenge"}}}, page(200, "{}"), "NL"), available, "NL"},
+		{"perplexity challenge, the API too", perplexityVerdict(&servicePage{code: 403, header: http.Header{"Cf-Mitigated": {"challenge"}}}, &servicePage{code: 403, header: http.Header{"Cf-Mitigated": {"challenge"}}}, "NL"), unknown, "NL"},
+		{"perplexity challenge, the API refuses", perplexityVerdict(&servicePage{code: 403, header: http.Header{"Cf-Mitigated": {"challenge"}}}, page(403, ""), "NL"), blocked, "NL"},
+		{"perplexity challenge, the API is a page", perplexityVerdict(&servicePage{code: 403, header: http.Header{"Cf-Mitigated": {"challenge"}}}, page(200, "<html>"), "NL"), unknown, "NL"},
+		{"perplexity challenge, the API down", perplexityVerdict(&servicePage{code: 403, header: http.Header{"Cf-Mitigated": {"challenge"}}}, page(502, ""), "NL"), unknown, "NL"},
+		{"perplexity challenge, the API silent", perplexityVerdict(&servicePage{code: 403, header: http.Header{"Cf-Mitigated": {"challenge"}}}, nil, "NL"), unknown, "NL"},
 		// hiddify-core#201: Muse is Meta AI's model, in the Meta AI app and on meta.ai
 		{"meta ai", metaAIVerdict(page(200, "<html>"), at("DE"), nil), available, "DE"},
 		{"meta ai iran", metaAIVerdict(page(200, "<html>"), at("IR"), nil), blocked, "IR"},
@@ -172,10 +192,10 @@ func TestYouTubePremiumPrice(t *testing.T) {
 }
 
 func TestIPTypeVerdict(t *testing.T) {
-	scaleway, err := parseIPQuery(page(200, `{"ip":"62.210.91.10","isp":{"asn":"AS12876","org":"Scaleway SAS","isp":"Scaleway SAS"},"location":{"country":"France","country_code":"fr","city":"Paris","state":"Île-de-France","zipcode":"","latitude":48.86,"longitude":2.33,"timezone":"Europe/Paris","localtime":"2026-12-05T15:28:37"},"risk":{"is_mobile":false,"is_vpn":false,"is_tor":false,"is_proxy":false,"is_datacenter":true,"risk_score":0}}`))
+	scaleway, err := parseIPQuery(page(200, `{"ip":"203.0.113.10","isp":{"asn":"AS12876","org":"Scaleway SAS","isp":"Scaleway SAS"},"location":{"country":"France","country_code":"fr","city":"Paris","state":"Île-de-France","zipcode":"","latitude":48.86,"longitude":2.33,"timezone":"Europe/Paris","localtime":"2026-12-05T15:28:37"},"risk":{"is_mobile":false,"is_vpn":false,"is_tor":false,"is_proxy":false,"is_datacenter":true,"risk_score":0}}`))
 	require.NoError(t, err)
 	require.Equal(t, &ServiceCheckAddress{
-		Ip: "62.210.91.10", CountryCode: "FR", Country: "France", Region: "Île-de-France", City: "Paris",
+		Ip: "203.0.113.10", CountryCode: "FR", Country: "France", Region: "Île-de-France", City: "Paris",
 		Asn: "AS12876", Org: "Scaleway SAS", Isp: "Scaleway SAS", Timezone: "Europe/Paris", Latitude: 48.86, Longitude: 2.33,
 		Datacenter: true, Source: ipquerySource,
 	}, scaleway)
@@ -392,7 +412,7 @@ func TestServiceCheckStepOfAFailedRequest(t *testing.T) {
 func TestAddressFallsBackOnCloudflare(t *testing.T) {
 	transport, _ := serviceTestTransport(t, func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/trace" {
-			_, _ = w.Write([]byte("fl=1\nip=62.210.91.10\nloc=FR\n"))
+			_, _ = w.Write([]byte("fl=1\nip=203.0.113.10\nloc=FR\n"))
 			return
 		}
 		w.WriteHeader(http.StatusBadGateway)
@@ -402,7 +422,7 @@ func TestAddressFallsBackOnCloudflare(t *testing.T) {
 	client := &serviceClient{transport: transport}
 	address, err := client.exitAddress(context.Background())
 	require.ErrorContains(t, err, "HTTP 502")
-	require.True(t, proto.Equal(&ServiceCheckAddress{Ip: "62.210.91.10", CountryCode: "FR", Source: cloudflareSource}, address), address.String())
+	require.True(t, proto.Equal(&ServiceCheckAddress{Ip: "203.0.113.10", CountryCode: "FR", Source: cloudflareSource}, address), address.String())
 	require.Len(t, client.takeSteps(), 2)
 }
 
@@ -417,7 +437,7 @@ func TestGooglePageIsFetchedOnceARun(t *testing.T) {
 		case "/gemini":
 			_, _ = w.Write([]byte(`,2,1,200,"IRN"`))
 		case "/ipquery":
-			_, _ = w.Write([]byte(`{"ip":"62.210.91.10","location":{"country_code":"DE"},"risk":{"is_datacenter":true}}`))
+			_, _ = w.Write([]byte(`{"ip":"203.0.113.10","location":{"country_code":"DE"},"risk":{"is_datacenter":true}}`))
 		}
 	})
 	defer func(gemini, ipquery string) { geminiPage, ipqueryURL = gemini, ipquery }(geminiPage, ipqueryURL)
@@ -435,7 +455,7 @@ func TestGooglePageIsFetchedOnceARun(t *testing.T) {
 	wait.Wait()
 	require.Equal(t, 2, asked, "Google's page and the address, once each")
 	for _, verdict := range verdicts {
-		require.Equal(t, ServiceStatus_SERVICE_STATUS_AVAILABLE, verdict.status)
+		require.Equal(t, ServiceStatus_SERVICE_STATUS_UNKNOWN, verdict.status)
 		require.Equal(t, "DE", verdict.region)
 		require.Equal(t, "Google places the address in IR", verdict.detail)
 		require.Len(t, verdict.steps, 2)
@@ -481,7 +501,7 @@ func TestMetaAIPassesTheBrowserCheck(t *testing.T) {
 		case r.URL.Path == "/__rd_verify_Q_6hBQVnrPzC" && r.Method == http.MethodPost && r.URL.Query().Get("challenge") == "3":
 			http.SetCookie(w, &http.Cookie{Name: "rd_challenge", Value: "1", Path: "/"})
 		case r.URL.Path == "/ipquery":
-			_, _ = w.Write([]byte(`{"ip":"62.210.91.10","location":{"country_code":"FI"}}`))
+			_, _ = w.Write([]byte(`{"ip":"203.0.113.10","location":{"country_code":"FI"}}`))
 		default:
 			w.WriteHeader(http.StatusNotFound)
 		}
@@ -509,7 +529,7 @@ func TestMetaAIBrowserCheckThatStays(t *testing.T) {
 			w.WriteHeader(http.StatusForbidden)
 			_, _ = w.Write([]byte(metaChallengePage))
 		case "/ipquery":
-			_, _ = w.Write([]byte(`{"ip":"62.210.91.10","location":{"country_code":"FI"}}`))
+			_, _ = w.Write([]byte(`{"ip":"203.0.113.10","location":{"country_code":"FI"}}`))
 		}
 	})
 	defer func(site, ipquery string) { metaAISite, ipqueryURL = site, ipquery }(metaAISite, ipqueryURL)
@@ -520,4 +540,251 @@ func TestMetaAIBrowserCheckThatStays(t *testing.T) {
 	verdict := checkMetaAI(context.Background(), client)
 	require.Equal(t, ServiceStatus_SERVICE_STATUS_UNKNOWN, verdict.status)
 	require.Equal(t, "FI", verdict.region)
+}
+
+// telegramAnswer is a Telegram server's resPQ to hello, a req_pq_multi.
+func telegramAnswer(hello []byte) string {
+	answer := binary.LittleEndian.AppendUint64(nil, 0)
+	answer = binary.LittleEndian.AppendUint64(answer, 1)
+	answer = binary.LittleEndian.AppendUint32(answer, 80)
+	answer = binary.LittleEndian.AppendUint32(answer, telegramResPQ)
+	answer = append(answer, hello[24:]...)
+	return string(append(answer, make([]byte, 60)...))
+}
+
+func TestTelegramVerdict(t *testing.T) {
+	nonce := telegramNonce{1, 2, 3}
+	resPQ := telegramAnswer(telegramHello(nonce, time.Now()))
+	site := `<html><title>Telegram Messenger</title>`
+	reset := errors.New("reset")
+	for _, tc := range []struct {
+		name      string
+		server    *servicePage
+		serverErr error
+		site      *servicePage
+		siteErr   error
+		status    ServiceStatus
+		detail    string
+	}{
+		{"both", page(200, resPQ), nil, page(200, site), nil, ServiceStatus_SERVICE_STATUS_AVAILABLE, ""},
+		{"server only", page(200, resPQ), nil, nil, reset, ServiceStatus_SERVICE_STATUS_PARTIAL, "the apps connect"},
+		{"another page for the site", page(200, resPQ), nil, page(200, "<title>Sign in</title>"), nil, ServiceStatus_SERVICE_STATUS_PARTIAL, "the apps connect"},
+		{"site only", nil, reset, page(200, site), nil, ServiceStatus_SERVICE_STATUS_PARTIAL, "t.me opens"},
+		{"another nonce", page(200, telegramAnswer(telegramHello(telegramNonce{9}, time.Now()))), nil, page(200, site), nil, ServiceStatus_SERVICE_STATUS_PARTIAL, "t.me opens"},
+		{"a filter's page for the server", page(200, "<title>Blocked by the network, call your provider</title>"), nil, nil, reset, ServiceStatus_SERVICE_STATUS_UNKNOWN, "HTTP 200"},
+		{"short answer", page(404, "\x6c\xfe\xff\xff"), nil, nil, reset, ServiceStatus_SERVICE_STATUS_UNKNOWN, "HTTP 404"},
+		{"site refuses", nil, reset, page(403, ""), nil, ServiceStatus_SERVICE_STATUS_BLOCKED, "403"},
+		{"none", nil, reset, nil, reset, ServiceStatus_SERVICE_STATUS_FAILED, "reset"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := telegramVerdict(tc.server, tc.serverErr, nonce, tc.site, tc.siteErr, at("DE"))
+			require.Equal(t, tc.status, got.status, got.detail)
+			require.Contains(t, got.detail, tc.detail)
+			if tc.status != ServiceStatus_SERVICE_STATUS_FAILED {
+				require.Equal(t, "DE", got.region)
+			}
+		})
+	}
+}
+
+func TestCheckTelegram(t *testing.T) {
+	transport, _ := serviceTestTransport(t, func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api":
+			hello, _ := io.ReadAll(r.Body)
+			if r.Method != http.MethodPost || len(hello) != 40 {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			_, _ = w.Write([]byte(telegramAnswer(hello)))
+		case "/t.me":
+			_, _ = w.Write([]byte("<title>Telegram Messenger</title>"))
+		case "/ipquery":
+			_, _ = w.Write([]byte(`{"ip":"203.0.113.10","location":{"country_code":"FR"}}`))
+		}
+	})
+	defer func(server, site, ipquery string) { telegramServer, telegramSite, ipqueryURL = server, site, ipquery }(telegramServer, telegramSite, ipqueryURL)
+	telegramServer, telegramSite, ipqueryURL = "https://example.com/api", "https://example.com/t.me", "https://example.com/ipquery"
+	client := &serviceClient{transport: transport}
+	client.jar, _ = newServiceJar()
+
+	verdict := checkTelegram(context.Background(), client)
+	require.Equal(t, ServiceStatus_SERVICE_STATUS_AVAILABLE, verdict.status, verdict.detail)
+	require.Equal(t, "FR", verdict.region)
+	methods := map[string]string{}
+	steps := client.takeSteps()
+	for _, step := range steps {
+		methods[step.Url] = step.Method
+	}
+	require.Equal(t, http.MethodPost, methods[telegramServer])
+	require.Equal(t, http.MethodGet, methods[telegramSite])
+	// the binary answer does not go into the report, whose strings must be UTF-8
+	_, err := proto.Marshal(&ServiceCheckResult{Steps: steps})
+	require.NoError(t, err)
+}
+
+// A site whose packets are dropped takes the whole time of the check; the address, which the other
+// checks of the run use too, is still looked up.
+func TestTelegramSiteThatHangsLeavesTheAddress(t *testing.T) {
+	transport, _ := serviceTestTransport(t, func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api":
+			hello, _ := io.ReadAll(r.Body)
+			_, _ = w.Write([]byte(telegramAnswer(hello)))
+		case "/t.me":
+			<-r.Context().Done()
+		case "/ipquery":
+			_, _ = w.Write([]byte(`{"ip":"203.0.113.10","location":{"country_code":"FR"}}`))
+		}
+	})
+	defer func(server, site, ipquery string) { telegramServer, telegramSite, ipqueryURL = server, site, ipquery }(telegramServer, telegramSite, ipqueryURL)
+	telegramServer, telegramSite, ipqueryURL = "https://example.com/api", "https://example.com/t.me", "https://example.com/ipquery"
+	run := &serviceRun{}
+	client := &serviceClient{transport: transport, run: run}
+	client.jar, _ = newServiceJar()
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+
+	verdict := checkTelegram(ctx, client)
+	require.Equal(t, ServiceStatus_SERVICE_STATUS_PARTIAL, verdict.status, verdict.detail)
+	require.Equal(t, "FR", verdict.region)
+	require.NotNil(t, run.exit)
+}
+
+// awsPage is an answer that came from link.
+func awsPage(code int, link, body string) *servicePage {
+	final, _ := url.Parse(link)
+	return &servicePage{code: code, body: body, final: final}
+}
+
+func TestAWSVerdict(t *testing.T) {
+	const (
+		site   = "https://aws.amazon.com/"
+		signIn = "https://us-east-2.signin.aws.amazon.com/oauth"
+	)
+	home := awsPage(200, site, "<title>Cloud Computing &amp; AI Services - Amazon Web Services (AWS)</title>")
+	console := awsPage(200, signIn, `<title>Amazon Web Services Sign-In</title>`)
+	reset := errors.New("reset")
+	for _, tc := range []struct {
+		name       string
+		site       *servicePage
+		siteErr    error
+		console    *servicePage
+		consoleErr error
+		status     ServiceStatus
+		detail     string
+	}{
+		{"both", home, nil, console, nil, ServiceStatus_SERVICE_STATUS_AVAILABLE, ""},
+		{"site only", home, nil, nil, reset, ServiceStatus_SERVICE_STATUS_PARTIAL, "aws.amazon.com opens"},
+		{"console refuses", home, nil, awsPage(403, signIn, ""), nil, ServiceStatus_SERVICE_STATUS_PARTIAL, "aws.amazon.com opens"},
+		{"console sends back to the site", home, nil, home, nil, ServiceStatus_SERVICE_STATUS_PARTIAL, "aws.amazon.com opens"},
+		{"a host that only looks like the sign-in", home, nil, awsPage(200, "https://evilsignin.aws.amazon.com/", "<title>AWS</title>"), nil, ServiceStatus_SERVICE_STATUS_PARTIAL, "aws.amazon.com opens"},
+		{"console only", nil, reset, console, nil, ServiceStatus_SERVICE_STATUS_PARTIAL, "sign-in page opens"},
+		{"both refuse", awsPage(403, site, "<title>ERROR</title>"), nil, awsPage(403, signIn, ""), nil, ServiceStatus_SERVICE_STATUS_BLOCKED, "403"},
+		{"site refuses, console hangs", awsPage(451, site, ""), nil, nil, reset, ServiceStatus_SERVICE_STATUS_BLOCKED, "451"},
+		{"console refuses, a filter's page for the site", awsPage(200, site, "<title>Blocked by the network</title>"), nil, awsPage(403, signIn, ""), nil, ServiceStatus_SERVICE_STATUS_BLOCKED, "403"},
+		{"a filter's page for both", awsPage(200, site, "<title>Filter</title>"), nil, awsPage(200, signIn, "<title>Filter</title>"), nil, ServiceStatus_SERVICE_STATUS_UNKNOWN, "HTTP 200"},
+		{"a browser check for the console", nil, reset, awsPage(202, signIn, ""), nil, ServiceStatus_SERVICE_STATUS_UNKNOWN, "HTTP 202"},
+		{"none", nil, reset, nil, reset, ServiceStatus_SERVICE_STATUS_FAILED, "reset"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := awsVerdict(tc.site, tc.siteErr, tc.console, tc.consoleErr, at("DE"))
+			require.Equal(t, tc.status, got.status, got.detail)
+			require.Contains(t, got.detail, tc.detail)
+			if tc.status != ServiceStatus_SERVICE_STATUS_FAILED {
+				require.Equal(t, "DE", got.region)
+			}
+		})
+	}
+}
+
+// A console whose packets are dropped takes the whole time of the check; the site and the address,
+// asked at the same time, still answer.
+func TestAWSConsoleThatHangsLeavesTheRest(t *testing.T) {
+	transport, _ := serviceTestTransport(t, func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/site":
+			_, _ = w.Write([]byte("<title>Amazon Web Services</title>"))
+		case "/console":
+			<-r.Context().Done()
+		case "/ipquery":
+			_, _ = w.Write([]byte(`{"ip":"203.0.113.10","location":{"country_code":"FR"}}`))
+		}
+	})
+	defer func(site, console, ipquery string) { awsSite, awsConsole, ipqueryURL = site, console, ipquery }(awsSite, awsConsole, ipqueryURL)
+	awsSite, awsConsole, ipqueryURL = "https://example.com/site", "https://example.com/console", "https://example.com/ipquery"
+	client := &serviceClient{transport: transport, run: &serviceRun{}}
+	client.jar, _ = newServiceJar()
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+
+	verdict := checkAWS(ctx, client)
+	require.Equal(t, ServiceStatus_SERVICE_STATUS_PARTIAL, verdict.status, verdict.detail)
+	require.Contains(t, verdict.detail, "aws.amazon.com opens")
+	require.Equal(t, "FR", verdict.region)
+}
+
+// TestCheckAWSLive asks AWS itself, with no proxy.
+func TestCheckAWSLive(t *testing.T) {
+	if os.Getenv("HIDDIFY_SERVICE_CHECK_E2E") == "" {
+		t.Skip("set HIDDIFY_SERVICE_CHECK_E2E=1 to ask the real services")
+	}
+	client := &serviceClient{transport: chromeTransport{}, run: &serviceRun{}}
+	client.jar, _ = newServiceJar()
+	ctx, cancel := context.WithTimeout(context.Background(), serviceCheckTimeout)
+	defer cancel()
+	verdict := checkAWS(ctx, client)
+	for _, step := range client.takeSteps() {
+		t.Logf("%d %s %dms %v %v %s", step.Code, step.Url, step.DurationMs, step.Redirects, step.Found, step.Error)
+	}
+	require.Equal(t, ServiceStatus_SERVICE_STATUS_AVAILABLE, verdict.status, verdict.detail)
+}
+
+func TestLinkedInVerdict(t *testing.T) {
+	const (
+		site = "https://www.linkedin.com/"
+		home = "<title>LinkedIn: Log In or Sign Up</title>"
+	)
+	for _, tc := range []struct {
+		name   string
+		page   *servicePage
+		status ServiceStatus
+		detail string
+	}{
+		{"opens", awsPage(200, site, home), ServiceStatus_SERVICE_STATUS_AVAILABLE, ""},
+		{"a country's site", awsPage(200, "https://nl.linkedin.com/", "<title>Meld u aan of schrijf u in | LinkedIn</title>"), ServiceStatus_SERVICE_STATUS_AVAILABLE, ""},
+		{"LinkedIn's own refusal", awsPage(999, site, ""), ServiceStatus_SERVICE_STATUS_BLOCKED, "refused (HTTP 999)"},
+		{"forbidden", awsPage(403, site, ""), ServiceStatus_SERVICE_STATUS_BLOCKED, "403"},
+		{"legal reasons", awsPage(451, site, ""), ServiceStatus_SERVICE_STATUS_BLOCKED, "451"},
+		{"cloudflare challenge", &servicePage{code: 403, header: http.Header{"Cf-Mitigated": {"challenge"}}}, ServiceStatus_SERVICE_STATUS_UNKNOWN, "person"},
+		{"a CAPTCHA", awsPage(200, site, "<title>Checking your browser - reCAPTCHA</title>"), ServiceStatus_SERVICE_STATUS_UNKNOWN, "HTTP 200"},
+		{"a filter's page", awsPage(200, "https://filter.example/", "<title>LinkedIn is blocked</title>"), ServiceStatus_SERVICE_STATUS_UNKNOWN, "HTTP 200"},
+		{"a host that only looks like it", awsPage(200, "https://evillinkedin.com/", home), ServiceStatus_SERVICE_STATUS_UNKNOWN, "HTTP 200"},
+		{"down", awsPage(502, site, home), ServiceStatus_SERVICE_STATUS_UNKNOWN, "HTTP 502"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := linkedInVerdict(tc.page, at("DE"))
+			require.Equal(t, tc.status, got.status, got.detail)
+			require.Contains(t, got.detail, tc.detail)
+			require.Equal(t, "DE", got.region)
+			// the country is only shown: without it the verdict is the same
+			require.Equal(t, tc.status, linkedInVerdict(tc.page, nil).status)
+		})
+	}
+}
+
+// TestCheckLinkedInLive asks LinkedIn itself, with no proxy.
+func TestCheckLinkedInLive(t *testing.T) {
+	if os.Getenv("HIDDIFY_SERVICE_CHECK_E2E") == "" {
+		t.Skip("set HIDDIFY_SERVICE_CHECK_E2E=1 to ask the real services")
+	}
+	client := &serviceClient{transport: chromeTransport{}, run: &serviceRun{}}
+	client.jar, _ = newServiceJar()
+	ctx, cancel := context.WithTimeout(context.Background(), serviceCheckTimeout)
+	defer cancel()
+	verdict := checkLinkedIn(ctx, client)
+	for _, step := range client.takeSteps() {
+		t.Logf("%d %s %dms %v %v %s", step.Code, step.Url, step.DurationMs, step.Redirects, step.Found, step.Error)
+	}
+	require.Equal(t, ServiceStatus_SERVICE_STATUS_AVAILABLE, verdict.status, verdict.detail)
 }

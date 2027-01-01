@@ -2,8 +2,12 @@ package config
 
 import (
 	"fmt"
+	"math"
+	"strconv"
+	"strings"
 
 	C "github.com/sagernet/sing-box/constant"
+	"github.com/sagernet/sing-box/hiddify/finalmask"
 	"github.com/sagernet/sing-box/option"
 )
 
@@ -70,15 +74,23 @@ func patchOutboundTLSTricks(base option.Outbound, configOpt HiddifyOptions) opti
 		return patchOutboundFragment(base, configOpt)
 	}
 
-	if tls == nil || !tls.Enabled || transport == nil {
+	if tls == nil || !tls.Enabled {
 		return base
 	}
 
-	switch transport.Type {
-	case C.V2RayTransportTypeWebsocket, C.V2RayTransportTypeGRPC, C.V2RayTransportTypeHTTPUpgrade, C.V2RayTransportTypeXHTTP, C.V2RayTransportTypeHTTP:
-		// fragment applies to TLS ClientHello on these transports
-	default:
-		return base
+	if transport == nil || transport.Type == "" || transport.Type == C.V2RayTransportTypeRaw {
+		// TLS right on the TCP connection. The other types here (Hysteria, TUIC, ...) are QUIC or make
+		// their own handshake, and REALITY is left as it is, whatever the protocol.
+		if !tlsEngineProtocols[base.Type] || (tls.Reality != nil && tls.Reality.Enabled) {
+			return base
+		}
+	} else {
+		switch transport.Type {
+		case C.V2RayTransportTypeWebsocket, C.V2RayTransportTypeGRPC, C.V2RayTransportTypeHTTPUpgrade, C.V2RayTransportTypeXHTTP, C.V2RayTransportTypeHTTP:
+			// fragment applies to TLS ClientHello on these transports
+		default:
+			return base
+		}
 	}
 
 	base = patchOutboundFragment(base, configOpt)
@@ -112,19 +124,56 @@ func patchOutboundFragment(base option.Outbound, configOpt HiddifyOptions) optio
 	if configOpt.TLSTricks.EnableFragment {
 		if opts, ok := base.Options.(option.DialerOptionsWrapper); ok {
 			dialer := opts.TakeDialerOptions()
+			if finalmask.HasDecoy222(dialer.FinalMask) || finalmask.HasGhost(dialer.FinalMask) {
+				return base // the link hides the name in its ClientHello, which needs it in one piece
+			}
+			if finalmask.HasSNIFragment(dialer.FinalMask) {
+				return base // the link cuts its ClientHello itself, and must get it uncut
+			}
 			dialer.TCPFastOpen = false
 			if !dialer.TLSFragment.Enabled {
-				dialer.TLSFragment = option.TLSFragmentOptions{
-					Enabled: true,
-					Size:    configOpt.TLSTricks.FragmentSize,
-					Sleep:   configOpt.TLSTricks.FragmentSleep,
-				}
+				dialer.TLSFragment = configOpt.TLSTricks.TLSFragment()
 			}
 			opts.ReplaceDialerOptions(dialer)
 		}
 	}
 
 	return base
+}
+
+// TLSFragment is the user's fragment settings as sing-box takes them, enabled.
+func (t TLSTricks) TLSFragment() option.TLSFragmentOptions {
+	fragment := option.TLSFragmentOptions{Enabled: true, Size: t.FragmentSize, Sleep: t.FragmentSleep}
+	if strings.EqualFold(strings.TrimSpace(t.FragmentPackets), "sni") {
+		fragment.Method = "sni"
+		// sing-box refuses a negative one, and the whole outbound with it; 0 is its default
+		fragment.MaxDelay = int32(min(max(t.FragmentMaxDelay, 0), math.MaxInt32))
+		return fragment
+	}
+	if packets := fragmentPacketRange(t.FragmentPackets); packets != "" {
+		fragment.Method, fragment.Range = "range", packets
+	}
+	return fragment
+}
+
+// fragmentPacketRange is packets as a range of sing-box's "range" method ("1-3"), and "" for its
+// default, the ClientHello alone. "tlshello" is that default, and so is a value that is no range of
+// packets counted from 1: it comes from an imported settings file or a profile's override, and
+// sing-box refuses the whole outbound with it.
+func fragmentPacketRange(packets string) string {
+	first, last, isRange := strings.Cut(strings.TrimSpace(packets), "-")
+	if !isRange {
+		last = first
+	}
+	from, err := strconv.ParseUint(strings.TrimSpace(first), 10, 31)
+	if err != nil || from == 0 {
+		return ""
+	}
+	to, err := strconv.ParseUint(strings.TrimSpace(last), 10, 31)
+	if err != nil || to < from {
+		return ""
+	}
+	return fmt.Sprintf("%d-%d", from, to)
 }
 
 func isOutboundReality(base option.Outbound) bool {
@@ -160,6 +209,16 @@ func patchEndpoint(base *option.Endpoint, configOpt HiddifyOptions, staticIPs *m
 }
 func patchOutbound(base option.Outbound, configOpt HiddifyOptions, staticIPs *map[string][]string) (*option.Outbound, error) {
 
+	if bond, ok := base.Options.(*option.BondOutboundOptions); ok {
+		for i := range bond.Outbounds {
+			leg, err := patchOutbound(bond.Outbounds[i].Outbound, configOpt, staticIPs)
+			if err != nil {
+				return nil, err
+			}
+			bond.Outbounds[i].Outbound = *leg
+		}
+		return &base, nil
+	}
 	base = patchOutboundTLSTricks(base, configOpt)
 	patchOutboundDiscoveryCountry(base, configOpt)
 
