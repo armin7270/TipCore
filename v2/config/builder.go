@@ -30,6 +30,27 @@ const (
 	BalancerToleranceRatio        = 0.15
 )
 
+// A connection its server did not open within this is tried through the next best server too: a
+// server gone silent held each connection for its handshake's 15 s, and videos stopped (hiddify-app
+// #3052). Long enough for a slow network, so a server that works is seldom doubled.
+const BalancerFailoverDelay = badoption.Duration(4 * time.Second)
+
+// A connection has this many servers to open through, its own and the next best ones; keep top
+// keeps as many running for the automatic groups (keepTopSpare).
+const BalancerFailoverMembers = 3
+
+// A server that failed this many connections in a row that the next one then carried is tested again in
+// the background with the sites that failed. Only if that test fails do new connections go to the others,
+// for a while (10 minutes), whatever its pings say. They do as well when it lost this many of its last
+// connections, four times as many, now and then: no test finds a server that carries the others (hiddify-app
+// #3128).
+const BalancerFailoverInvalidAfter = 5
+
+// A site that failed this many times in a row through its server, which itself works, goes through
+// another one for a while: some sites are blocked at one server's exit, and an app tried the same
+// server 26 times (hiddify-app #3052). One failure may be chance.
+const BalancerSiteFailures = 2
+
 const (
 	DNSRemoteTag         = "dns-remote"
 	DNSRemoteTagFallback = "dns-remote-fallback"
@@ -46,8 +67,12 @@ const (
 	// all DNS rules and the DNS final use these
 	DNSMultiDirectTag = "dns-direct-group"
 	DNSMultiRemoteTag = "dns-remote-group"
+	// the hosts of the URL tests: the direct and the remote servers asked at once (see setDns)
+	DNSTestTag = "dns-test-group"
 	// DoH on 443 through the profile alone (past the extra security hop): the remote group's last resort
 	DNSRemoteViaProfileTag = "dns-remote-via-profile"
+	// DNSHopTag is the user's remote server past the extra security hop, for the hop's own name
+	DNSHopTag = "dns-hop"
 
 	OutboundDirectTag = "direct §hide§"
 	OutboundBypassTag = "bypass §hide§"
@@ -67,9 +92,10 @@ const (
 )
 
 var (
+	// Deprecated: read the built configuration instead. A build no longer changes this default.
 	OutboundMainDetour       = OutboundSelectTag
 	OutboundWARPConfigDetour = OutboundDirectFragmentTag
-	PredefinedOutboundTags   = []string{OutboundDirectTag, OutboundBypassTag, OutboundSelectTag, OutboundURLTestTag, OutboundDirectFragmentTag, ChainExtraSecurityTag, ChainUnblockerTag}
+	PredefinedOutboundTags   = []string{OutboundDirectTag, OutboundBypassTag, OutboundSelectTag, OutboundURLTestTag, OutboundRoundRobinTag, OutboundDirectFragmentTag, ChainExtraSecurityTag, ChainUnblockerTag}
 )
 
 // TODO include selectors
@@ -105,9 +131,10 @@ func BuildConfig(ctx context.Context, hopts *HiddifyOptions, inputOpt *ReadOptio
 	staticIPs := make(map[string][]string)
 	// staticIPs["api.cloudflareclient.com"] = []string{"104.16.192.82", "2606:4700::6810:1854", getRandomWarpIP()}
 	setNTP(&options, hopts)
-	if err := setOutbounds(ctx, &options, input, hopts, &staticIPs); err != nil {
+	if err := setOutbounds(ctx, &options, input, inputOpt.Helpers, hopts, &staticIPs); err != nil {
 		return nil, err
 	}
+	KeepInItsPlace(ctx, &options)
 	if err := setDns(&options, hopts, &staticIPs); err != nil {
 		return nil, err
 	}
@@ -185,33 +212,26 @@ func isDNSOutbound(out option.Outbound) bool {
 		return true
 	}
 	invalid, ok := out.Options.(*option.HInvalidOptions)
-	return ok && invalid.OriginalType == C.TypeDNS
+	return ok && invalid.OriginalType == C.TypeDNS // a placeholder, which must not end up as a selectable proxy
 }
 
-func setOutbounds(ctx context.Context, options *option.Options, input *option.Options, opt *HiddifyOptions, staticIPs *map[string][]string) error {
+func setOutbounds(ctx context.Context, options *option.Options, input *option.Options, helpers map[string]bool, opt *HiddifyOptions, staticIPs *map[string][]string) error {
 	var outbounds []option.Outbound
 	var endpoints []option.Endpoint
 	var tags []string
 	// balancerTags are the tags the "lowest" and "balance" groups pick from: every selectable one
-	// but a plain direct, which only the select group offers
+	// but a plain direct and a message of the panel (isMessageOutbound), which only the select group
+	// offers
 	var balancerTags []string
-	// OutboundMainProxyTag = OutboundSelectTag
-	// inbound==warp over proxies
-	// outbound==proxies over warp
-	OutboundMainDetour = OutboundSelectTag
-	OutboundWARPConfigDetour = OutboundDirectFragmentTag
 	chainPsiphon := chainUsesPsiphon(opt)
 	keptPsiphon := ""
 	removedPsiphon := map[string]bool{}
-	wantedPsiphon := firstVisiblePsiphon(input.Outbounds) // empty: the first Psiphon, hidden or not
+	withoutProfileResolvers(input)
+	withoutWay := settleDetours(input)
+	wantedPsiphon := firstVisiblePsiphon(input.Outbounds, helpers) // empty: the first Psiphon, hidden or not
 	for _, out := range input.Outbounds {
 
-		if contains(PredefinedOutboundTags, out.Tag) {
-			continue
-		}
-		// dns outbounds were removed in sing-box 1.13; the parser turns them into hinvalid
-		// placeholders, which must not end up as selectable proxies
-		if isDNSOutbound(out) {
+		if isLeftOutbound(out) || withoutWay[out.Tag] {
 			continue
 		}
 		// read before patching: the app's own fragment setting would make every direct look
@@ -223,40 +243,30 @@ func setOutbounds(ctx context.Context, options *option.Options, input *option.Op
 		}
 		out = *outbound
 
-		switch out.Type {
-		case C.TypeBlock:
-			continue
-		case C.TypeSelector, C.TypeURLTest:
-			continue
-		case C.TypeCustom:
-			continue
-		default:
-
-			if contains([]string{"direct", "bypass", "block"}, out.Tag) {
+		// Psiphon runs as one instance per process: a Psiphon chain hop replaces every
+		// Psiphon of the profile, otherwise only the first one is kept: the first proxy the
+		// user sees, so a hidden handshake_via helper does not take its place
+		if out.Type == C.TypePsiphon {
+			if chainPsiphon || keptPsiphon != "" || (wantedPsiphon != "" && out.Tag != wantedPsiphon) {
+				removedPsiphon[out.Tag] = true
 				continue
 			}
-			// Psiphon runs as one instance per process: a Psiphon chain hop replaces every
-			// Psiphon of the profile, otherwise only the first one is kept: the first proxy the
-			// user sees, so a hidden handshake_via helper does not take its place
-			if out.Type == C.TypePsiphon {
-				if chainPsiphon || keptPsiphon != "" || (wantedPsiphon != "" && out.Tag != wantedPsiphon) {
-					removedPsiphon[out.Tag] = true
-					continue
-				}
-				keptPsiphon = out.Tag
-			}
-			if !strings.Contains(out.Tag, "§hide§") {
-				tags = append(tags, out.Tag)
-				if !plainDirect {
-					balancerTags = append(balancerTags, out.Tag)
-				}
-			}
-			outbounds = append(outbounds, out)
+			keptPsiphon = out.Tag
 		}
+		if !strings.Contains(out.Tag, "§hide§") && !helpers[out.Tag] {
+			tags = append(tags, out.Tag)
+			if !plainDirect && !isMessageOutbound(out) {
+				balancerTags = append(balancerTags, out.Tag)
+			}
+		}
+		outbounds = append(outbounds, out)
 	}
 
 	for _, end := range input.Endpoints {
 		if contains(PredefinedOutboundTags, end.Tag) {
+			continue
+		}
+		if withoutWay[end.Tag] {
 			continue
 		}
 		out, err := patchEndpoint(&end, *opt, staticIPs)
@@ -266,9 +276,11 @@ func setOutbounds(ctx context.Context, options *option.Options, input *option.Op
 
 		// a Tailscale endpoint without an exit node only reaches the tailnet: routed to, not picked
 		// (see tailnet.go)
-		if isProxyEndpoint(*out) && !strings.Contains(out.Tag, "§hide§") {
+		if isProxyEndpoint(*out) && !strings.Contains(out.Tag, "§hide§") && !helpers[out.Tag] {
 			tags = append(tags, out.Tag)
-			balancerTags = append(balancerTags, out.Tag)
+			if !isMessageEndpoint(*out) {
+				balancerTags = append(balancerTags, out.Tag)
+			}
 		}
 
 		endpoints = append(endpoints, *out)
@@ -277,16 +289,20 @@ func setOutbounds(ctx context.Context, options *option.Options, input *option.Op
 	if err := setChainHop(ctx, opt, &outbounds, &endpoints, staticIPs); err != nil {
 		return err
 	}
-	psiphonKeepServer(outbounds, *opt)
+	proxies := withLegs(outbounds) // the steps below change the options of each
+	psiphonKeepServer(proxies, *opt)
 	fitWireGuardInWireGuard(endpoints)
-	warpBehindDetour(outbounds, endpoints)
+	warpBehindDetour(proxies, endpoints)
+	noiseForFixedWarpServer(endpoints)
+	checkWarpMasqueData(endpoints)
+	openVPNExitNotify(endpoints)
 	// before the engine choice: a spoof needs Go's or uTLS's TLS
-	patchOutboundsTLSSpoof(outbounds, *opt)
+	patchOutboundsTLSSpoof(proxies, *opt)
 	systemEngine := ""
 	if opt.UseSystemTLSEngine == nil || *opt.UseSystemTLSEngine {
 		systemEngine = usableTLSEngine()
 	}
-	chooseTLSEngines(outbounds, systemEngine)
+	chooseTLSEngines(proxies, systemEngine)
 	if len(opt.ConnectionTestUrls) == 0 {
 		opt.ConnectionTestUrls = []string{opt.ConnectionTestUrl, "https://www.google.com/generate_204", "http://captive.apple.com/generate_204", "https://cp.cloudflare.com"}
 		if isBlockedConnectionTestUrl(opt.ConnectionTestUrl) {
@@ -326,6 +342,12 @@ func setOutbounds(ctx context.Context, options *option.Options, input *option.Op
 			// same server (TipPro device log, 2026-12-28)
 			MinStay:             badoption.Duration(120 * time.Second),
 			SwitchConfirmations: 2,
+			// failover only leaves a member that died mid-use; it does not
+			// override the stickiness above for a merely faster rival
+			FailoverDelay:        BalancerFailoverDelay,
+			FailoverMembers:      BalancerFailoverMembers,
+			FailoverInvalidAfter: BalancerFailoverInvalidAfter,
+			SiteFailures:         BalancerSiteFailures,
 			// IdleTimeout:               badoption.Duration(opt.URLTestInterval.Duration().Nanoseconds() * 3),
 			InterruptExistConnections: true,
 		},
@@ -370,8 +392,8 @@ func setOutbounds(ctx context.Context, options *option.Options, input *option.Op
 		Type: C.TypeSelector,
 		Tag:  OutboundSelectTag,
 		Options: &option.SelectorOutboundOptions{
-			Outbounds:                 selectorTags,
-			Default:                   defaultSelect,
+			Outbounds:                 option.OutboundReferences(selectorTags...),
+			Default:                   option.OutboundReference{Tag: defaultSelect},
 			InterruptExistConnections: true,
 		},
 	}
@@ -394,11 +416,7 @@ func setOutbounds(ctx context.Context, options *option.Options, input *option.Op
 						AbstractDialerOptions: option.AbstractDialerOptions{
 							TCPFastOpen: false,
 						},
-						TLSFragment: option.TLSFragmentOptions{
-							Enabled: true,
-							Size:    opt.TLSTricks.FragmentSize,
-							Sleep:   opt.TLSTricks.FragmentSleep,
-						},
+						TLSFragment: opt.TLSTricks.TLSFragment(),
 					},
 				},
 			},
@@ -468,6 +486,11 @@ func setExperimental(options *option.Options, hopt *HiddifyOptions) {
 				Interval:       badoption.Duration(hopt.URLTestInterval.Duration()),
 				DebounceWindow: badoption.Duration(time.Millisecond * 500),
 				IdleTimeout:    badoption.Duration(hopt.URLTestInterval.Duration().Nanoseconds() * 3),
+				// failed connections have a proxy tested at most this often: each used to ask for a ping
+				RetestGap: badoption.Duration(30 * time.Second),
+				// which proxies worked in the other profiles is kept across a change of profile: enough
+				// for several subscriptions, and small enough to save with every pick (hiddify-app #3149)
+				Remembered: rememberedResults(C.IsIos),
 				// a proxy that answered its last test but whose connections to 5 sites fail within 30s
 				// (do not open, or get no answer) is tested with those sites (at most every 30s), and
 				// sites not known to work with other proxies too, so the groups leave a dead server in
@@ -512,10 +535,11 @@ func setLog(options *option.Options, opt *HiddifyOptions) {
 	maxSize := new(byteformats.MemoryBytes)
 	common.Must(maxSize.UnmarshalJSON([]byte(strconv.Itoa(maxLogSize))))
 	options.Log = &option.LogOptions{
-		Level:        opt.LogLevel,
-		Output:       opt.LogFile,
-		Disabled:     false,
-		Timestamp:    false,
+		Level:    opt.LogLevel,
+		Output:   opt.LogFile,
+		Disabled: false,
+		// a report of a night is read next to the app's and the extension's logs, which have times (hiddify-app#3198)
+		Timestamp:    true,
 		DisableColor: true,
 
 		OutputMaxSize: maxSize,
@@ -764,6 +788,7 @@ func setInbound(options *option.Options, hopt *HiddifyOptions) error {
 }
 
 func setRoutingOptions(options *option.Options, hopt *HiddifyOptions) error {
+	mainDetour := hopt.mainDetour()
 	dnsRules := []option.DefaultDNSRule{}
 	routeRules := []option.Rule{}
 	rulesets := []option.RuleSet{}
@@ -816,14 +841,19 @@ func setRoutingOptions(options *option.Options, hopt *HiddifyOptions) error {
 	if tailnet != "" {
 		dnsRules = append(dnsRules, tailnetDNSRule(hopt))
 	}
-	dnsRules = append(dnsRules, forceDirectRules...)
 
 	// the app's rules, and the groups of their proxy filters, which the IPv6 rejects below need
-	appRules := buildAppRouteRules(hopt, options)
+	appRules, err := buildAppRouteRules(hopt, options)
+	if err != nil {
+		return err
+	}
 	useAppRules := hopt.RouteRule != nil && hopt.RouteRule.RouteRule != nil
 	if useAppRules {
 		options.Outbounds = append(options.Outbounds, appRules.outbounds...)
+		options.DNS.Servers = append(options.DNS.Servers, appRules.dnsServers...)
+		dnsRules = append(dnsRules, appRules.clientDNSRules(options.Inbounds)...)
 	}
+	dnsRules = append(dnsRules, forceDirectRules...)
 
 	// An IPv6 connection is refused at once, before its handshake, so the app falls back to IPv4
 	// instead of being accepted and then closed by the proxy: every one while IPv6 is off for the
@@ -847,7 +877,7 @@ func setRoutingOptions(options *option.Options, hopt *HiddifyOptions) error {
 					RawDefaultRule: option.RawDefaultRule{IPVersion: 6, IPIsPrivate: true},
 					RuleAction: option.RuleAction{
 						Action:       C.RuleActionTypeRoute,
-						RouteOptions: option.RouteActionOptions{Outbound: OutboundDirectTag},
+						RouteOptions: option.RouteActionOptions{Outbound: option.OutboundReference{Tag: OutboundDirectTag}},
 					},
 				},
 			})
@@ -855,7 +885,7 @@ func setRoutingOptions(options *option.Options, hopt *HiddifyOptions) error {
 		// the main proxy, and each proxy filter's group or proxy the app's rules send to:
 		// ipv6_unavailable_via judges by where the later rules route the connection, so one rule
 		// per target covers all the rules that use it
-		ipv6Via := []string{ipv6ByOutbound(hopt, OutboundMainDetour)}
+		ipv6Via := []string{ipv6ByOutbound(hopt, mainDetour)}
 		if ipv6ForClients(hopt.IPv6Mode) {
 			ipv6Via = append(ipv6Via, appRules.proxyTargets...)
 		}
@@ -913,12 +943,12 @@ func setRoutingOptions(options *option.Options, hopt *HiddifyOptions) error {
 			RuleAction: option.RuleAction{
 				Action: C.RuleActionTypeRoute,
 				RouteOptions: option.RouteActionOptions{
-					Outbound: OutboundMainDetour,
+					Outbound: option.OutboundReference{Tag: mainDetour},
 				},
 			},
 		},
 	})
-	if rule, ok := remoteDNSRouteRule(hopt, OutboundMainDetour); ok {
+	if rule, ok := remoteDNSRouteRule(hopt, mainDetour); ok {
 		routeRules = append(routeRules, rule)
 	}
 	userRulesAt := len(routeRules)
@@ -952,7 +982,7 @@ func setRoutingOptions(options *option.Options, hopt *HiddifyOptions) error {
 					RuleAction: option.RuleAction{
 						Action: C.RuleActionTypeRoute,
 						RouteOptions: option.RouteActionOptions{
-							Outbound: OutboundDirectTag,
+							Outbound: option.OutboundReference{Tag: OutboundDirectTag},
 						},
 					},
 				},
@@ -1018,7 +1048,7 @@ func setRoutingOptions(options *option.Options, hopt *HiddifyOptions) error {
 			RemoteOptions: option.RemoteRuleSet{
 				URL:            "https://raw.githubusercontent.com/hiddify/hiddify-geo/rule-set/block/geosite-category-ads-all.srs",
 				UpdateInterval: badoption.Duration(5 * time.Hour * 24),
-				DownloadDetour: OutboundSelectTag,
+				DownloadDetour: option.OutboundReference{Tag: OutboundSelectTag},
 			},
 		})
 		rulesets = append(rulesets, option.RuleSet{
@@ -1028,7 +1058,7 @@ func setRoutingOptions(options *option.Options, hopt *HiddifyOptions) error {
 			RemoteOptions: option.RemoteRuleSet{
 				URL:            "https://raw.githubusercontent.com/hiddify/hiddify-geo/rule-set/block/geosite-malware.srs",
 				UpdateInterval: badoption.Duration(5 * time.Hour * 24),
-				DownloadDetour: OutboundSelectTag,
+				DownloadDetour: option.OutboundReference{Tag: OutboundSelectTag},
 			},
 		})
 		rulesets = append(rulesets, option.RuleSet{
@@ -1038,7 +1068,7 @@ func setRoutingOptions(options *option.Options, hopt *HiddifyOptions) error {
 			RemoteOptions: option.RemoteRuleSet{
 				URL:            "https://raw.githubusercontent.com/hiddify/hiddify-geo/rule-set/block/geosite-phishing.srs",
 				UpdateInterval: badoption.Duration(5 * time.Hour * 24),
-				DownloadDetour: OutboundSelectTag,
+				DownloadDetour: option.OutboundReference{Tag: OutboundSelectTag},
 			},
 		})
 		rulesets = append(rulesets, option.RuleSet{
@@ -1048,7 +1078,7 @@ func setRoutingOptions(options *option.Options, hopt *HiddifyOptions) error {
 			RemoteOptions: option.RemoteRuleSet{
 				URL:            "https://raw.githubusercontent.com/hiddify/hiddify-geo/rule-set/block/geosite-cryptominers.srs",
 				UpdateInterval: badoption.Duration(5 * time.Hour * 24),
-				DownloadDetour: OutboundSelectTag,
+				DownloadDetour: option.OutboundReference{Tag: OutboundSelectTag},
 			},
 		})
 		rulesets = append(rulesets, option.RuleSet{
@@ -1058,7 +1088,7 @@ func setRoutingOptions(options *option.Options, hopt *HiddifyOptions) error {
 			RemoteOptions: option.RemoteRuleSet{
 				URL:            "https://raw.githubusercontent.com/hiddify/hiddify-geo/rule-set/block/geoip-phishing.srs",
 				UpdateInterval: badoption.Duration(5 * time.Hour * 24),
-				DownloadDetour: OutboundSelectTag,
+				DownloadDetour: option.OutboundReference{Tag: OutboundSelectTag},
 			},
 		})
 		rulesets = append(rulesets, option.RuleSet{
@@ -1068,7 +1098,7 @@ func setRoutingOptions(options *option.Options, hopt *HiddifyOptions) error {
 			RemoteOptions: option.RemoteRuleSet{
 				URL:            "https://raw.githubusercontent.com/hiddify/hiddify-geo/rule-set/block/geoip-malware.srs",
 				UpdateInterval: badoption.Duration(5 * time.Hour * 24),
-				DownloadDetour: OutboundSelectTag,
+				DownloadDetour: option.OutboundReference{Tag: OutboundSelectTag},
 			},
 		})
 
@@ -1133,7 +1163,7 @@ func setRoutingOptions(options *option.Options, hopt *HiddifyOptions) error {
 				RuleAction: option.RuleAction{
 					Action: C.RuleActionTypeRoute,
 					RouteOptions: option.RouteActionOptions{
-						Outbound: OutboundDirectTag,
+						Outbound: option.OutboundReference{Tag: OutboundDirectTag},
 					},
 				},
 			},
@@ -1167,7 +1197,7 @@ func setRoutingOptions(options *option.Options, hopt *HiddifyOptions) error {
 			RemoteOptions: option.RemoteRuleSet{
 				URL:            "https://raw.githubusercontent.com/hiddify/hiddify-geo/rule-set/country/geoip-" + hopt.Region + ".srs",
 				UpdateInterval: badoption.Duration(5 * time.Hour * 24),
-				DownloadDetour: OutboundSelectTag,
+				DownloadDetour: option.OutboundReference{Tag: OutboundSelectTag},
 			},
 		})
 		rulesets = append(rulesets, option.RuleSet{
@@ -1177,7 +1207,7 @@ func setRoutingOptions(options *option.Options, hopt *HiddifyOptions) error {
 			RemoteOptions: option.RemoteRuleSet{
 				URL:            "https://raw.githubusercontent.com/hiddify/hiddify-geo/rule-set/country/geosite-" + hopt.Region + ".srs",
 				UpdateInterval: badoption.Duration(5 * time.Hour * 24),
-				DownloadDetour: OutboundSelectTag,
+				DownloadDetour: option.OutboundReference{Tag: OutboundSelectTag},
 			},
 		})
 
@@ -1193,7 +1223,7 @@ func setRoutingOptions(options *option.Options, hopt *HiddifyOptions) error {
 				RuleAction: option.RuleAction{
 					Action: C.RuleActionTypeRoute,
 					RouteOptions: option.RouteActionOptions{
-						Outbound: OutboundDirectTag,
+						Outbound: option.OutboundReference{Tag: OutboundDirectTag},
 					},
 				},
 			},
@@ -1201,20 +1231,26 @@ func setRoutingOptions(options *option.Options, hopt *HiddifyOptions) error {
 	}
 	// block-quic: after every rule that sends traffic direct, so only the QUIC bound for the proxy
 	// is rejected (the app's list rejects its own proxy rules' QUIC, see appRouteRules.add); none
-	// when the rest goes direct (default-outbound)
-	if hopt.RouteOptions.BlockQuic && defaultOutbound(hopt) == OutboundMainDetour {
+	// when the rest goes direct or is refused whole (default-outbound)
+	if rule, ok := blockUnmatchedRule(hopt); ok {
+		if appRule, open := appPortRule(hopt); open {
+			routeRules = append(routeRules, appRule)
+		}
+		routeRules = append(routeRules, rule)
+	} else if hopt.RouteOptions.BlockQuic && defaultOutbound(hopt) == mainDetour {
 		routeRules = append(routeRules, rejectQuicRule(option.RawDefaultRule{Protocol: []string{C.ProtocolQUIC}}))
 	}
 	routeRules = withResolveDestination(routeRules, userRulesAt, hopt)
-	// the LAN sharing guard first: a connection the user did not want shared is refused before anything
+	// the tunnels' own connections and the LAN sharing guard first: a connection the user did not want is
+	// refused before anything
 	guard, err := lanSharingGuardRules(options.Inbounds, hopt)
 	if err != nil {
 		return err
 	}
-	routeRules = append(guard, routeRules...)
+	routeRules = append(append(tunnelInboundRules(options.Endpoints), guard...), routeRules...)
 	options.Route = &option.RouteOptions{
 		Rules:               routeRules,
-		Final:               defaultOutbound(hopt),
+		Final:               option.OutboundReference{Tag: defaultOutbound(hopt)},
 		IPv6Fallback:        ipv6ForClients(hopt.IPv6Mode), // see ipv6ForClients
 		AutoDetectInterface: (!C.IsAndroid && !C.IsIos) && (hopt.EnableTun || hopt.EnableTunService),
 		DefaultDomainResolver: &option.DomainResolveOptions{
@@ -1257,7 +1293,7 @@ func setRoutingOptions(options *option.Options, hopt *HiddifyOptions) error {
 						Server: DNSFakeTag,
 						AbstractDNSRouteActionOptions: option.AbstractDNSRouteActionOptions{
 							Strategy:       clientDNSStrategy(hopt.RemoteDnsDomainStrategy, hopt.IPv6Mode),
-							IPv6ByOutbound: ipv6ByOutbound(hopt, OutboundMainDetour),
+							IPv6ByOutbound: ipv6ByOutbound(hopt, mainDetour),
 							RewriteTTL:     &DEFAULT_DNS_TTL,
 							DisableCache:   true,
 							BypassIfFailed: true,
@@ -1278,7 +1314,7 @@ func setRoutingOptions(options *option.Options, hopt *HiddifyOptions) error {
 					// no AAAA for the apps unless the IPv6 mode turns IPv6 on, and then none
 					// through a proxy found without IPv6 (hiddify-app #2307, #2420)
 					Strategy:       clientDNSStrategy(hopt.RemoteDnsDomainStrategy, hopt.IPv6Mode),
-					IPv6ByOutbound: ipv6ByOutbound(hopt, OutboundMainDetour),
+					IPv6ByOutbound: ipv6ByOutbound(hopt, mainDetour),
 					RewriteTTL:     &DEFAULT_DNS_TTL,
 					BypassIfFailed: false,
 				},
@@ -1387,12 +1423,12 @@ func getIPs(domains ...string) []string {
 	for ip := range resChan {
 		res = append(res, ip)
 	}
-	if len(res) == 0 && ipMaps[domains[0]] != nil {
+	ipMapsMutex.Lock()
+	defer ipMapsMutex.Unlock()
+	if len(res) == 0 {
 		return ipMaps[domains[0]]
 	}
-	ipMapsMutex.Lock()
 	ipMaps[domains[0]] = res
-	ipMapsMutex.Unlock()
 
 	return res
 }
@@ -1476,4 +1512,13 @@ func isPlainDirect(out option.Outbound) bool {
 		return true
 	}
 	return !direct.TLSFragment.Enabled && direct.FinalMask.IsEmpty()
+}
+
+// rememberedResults is how many results of other profiles' proxies are kept. Each save writes all of them
+// again, which took some 4 MB for a moment with 1000: too much beside the 50 MB an iOS VPN may use.
+func rememberedResults(ios bool) int {
+	if ios {
+		return 200
+	}
+	return 1000
 }

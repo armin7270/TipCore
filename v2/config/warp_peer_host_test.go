@@ -1,12 +1,17 @@
 package config
 
 import (
+	"net"
 	"net/netip"
+	"reflect"
+	"strconv"
 	"testing"
 
 	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/experimental/libbox"
+	"github.com/sagernet/sing-box/hiddify/warpscan"
 	"github.com/sagernet/sing-box/option"
+	"github.com/sagernet/sing-wireguard/hiddify"
 )
 
 const testPrivateKey = "aGlkZGlmeS1oaWRkaWZ5LWhpZGRpZnktaGlkZGlmeT0="
@@ -120,7 +125,7 @@ func TestPatchWarpAutoConfigIsValid(t *testing.T) {
 	endpoint := testWireGuardEndpoint("auto4", 0, warpPublicKey, 0)
 	patchTestEndpoint(t, &endpoint)
 	opts := endpoint.Options.(*option.WARPEndpointOptions)
-	opts.Detour = "direct"
+	opts.Detour = option.OutboundReference{Tag: "direct"}
 	warpBehindDetour(nil, []option.Endpoint{endpoint})
 	if len(opts.FallbackAddress) != 1 || !opts.FallbackAddress[0].Is4() {
 		t.Fatalf("fallback %v, want one IPv4 address", opts.FallbackAddress)
@@ -131,5 +136,153 @@ func TestPatchWarpAutoConfigIsValid(t *testing.T) {
 	}
 	if err := libbox.CheckConfigOptions(&options); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// hiddify-core#272: the address and port of a WARP link were dropped, so the core used its own. An
+// address without a port, a domain or auto is still left to the scanner.
+func TestPatchWarpKeepsLinkServer(t *testing.T) {
+	for _, test := range []struct{ link, server string }{
+		{"aether://162.159.198.2:8443?protocol=masque#a", "162.159.198.2:8443"},
+		{"aether://?protocol=wg-over-masque&outer=162.159.198.2:8443#a", "162.159.198.2:8443"},
+		{"warp://id@188.114.97.1:2408?mode=wg#a", "188.114.97.1:2408"},
+		{"warp://id@[2606:4700:103::1]:443?mode=masque#a", "[2606:4700:103::1]:443"},
+		{"aether://?protocol=masque#a", ":0"},
+		{"warp://id@auto:8443?mode=masque#a", ":0"},
+		{"warp://id@188.114.97.1?mode=wg#a", ":0"},
+		{"warp://id@engage.cloudflareclient.com:2408#a", ":0"},
+	} {
+		options, err := ParseConfig(libbox.BaseContext(nil), &ReadOptions{Content: test.link}, false, DefaultHiddifyOptions(), false)
+		if err != nil {
+			t.Fatal(test.link, err)
+		}
+		endpoint := options.Endpoints[0]
+		for _, final := range []bool{false, true} {
+			if err = patchWarp(&endpoint, DefaultHiddifyOptions(), final, map[string][]string{}); err != nil {
+				t.Fatal(err)
+			}
+			server := endpoint.Options.(*option.WARPEndpointOptions).ServerOptions
+			if got := net.JoinHostPort(server.Server, strconv.Itoa(int(server.ServerPort))); got != test.server {
+				t.Fatalf("%s: server is %s, not %s", test.link, got, test.server)
+			}
+		}
+	}
+}
+
+// in auto mode, in any case as the engine reads it, a port without an address stays WireGuard's: the scanner's
+// ports are MASQUE's too
+func TestWarpAutoModeKeepsPortInAnyCase(t *testing.T) {
+	for mode, kept := range map[string]bool{"auto": true, "Auto": true, "AUTO": true, "wg": false} {
+		opts := option.WARPEndpointOptions{Mode: mode, Scanner: &option.WARPScannerOptions{Enabled: true}}
+		opts.ServerPort = 2408
+		keepWarpPort(&opts)
+		if (opts.ServerPort == 2408) != kept || (len(opts.Scanner.Ports) == 0) != kept {
+			t.Errorf("%s: server port %d, scanned ports %v", mode, opts.ServerPort, opts.Scanner.Ports)
+		}
+	}
+}
+
+// a WARP server of the user's own turns the scanner off, and with it the search for noise: WireGuard
+// gets a preset then, unless the link has noise, turns the search off, or goes through a detour
+func TestFixedWarpServerNoise(t *testing.T) {
+	noiseOf := func(name string) hiddify.NoiseOptions {
+		preset, found := warpscan.NoisePresetByName(name)
+		if !found {
+			t.Fatal("no preset ", name)
+		}
+		return preset.WireGuard()
+	}
+	none := hiddify.NoiseOptions{}
+	const fixed = "162.159.192.7:2408"
+	for _, test := range []struct {
+		link  string
+		first hiddify.NoiseOptions // of the hop that dials the network
+		hops  int
+	}{
+		{"warp://id@" + fixed + "?mode=wg#a", noiseOf("dns-google"), 1},
+		{"aether://" + fixed + "?protocol=wg#a", noiseOf("dns-google"), 1},
+		{"warp://id@" + fixed + "?mode=wg&noise_presets=sip#a", noiseOf("sip"), 1},
+		{"warp://id@" + fixed + "?mode=wg&ifpm=quic#a", noiseOf("quic"), 1},
+		{"aether://" + fixed + "?protocol=wg&noize=off#a", none, 1},
+		{"warp://id@" + fixed + "?mode=wg&scanner=0#a", none, 1},
+		{"warp://id@" + fixed + "?mode=masque#a", none, 1},
+		{"warp://id@" + fixed + "?mode=auto#a", none, 1},
+		{"warp://id@auto?mode=wg#a", none, 1}, // the scanner finds the noise
+		{"aether://?protocol=gool&outer=" + fixed + "&inner=162.159.195.9:2408#a", noiseOf("dns-google"), 2},
+	} {
+		profile, err := ParseConfig(libbox.BaseContext(nil), &ReadOptions{Content: test.link}, false, DefaultHiddifyOptions(), false)
+		if err != nil {
+			t.Fatal(test.link, err)
+		}
+		built, err := BuildConfig(libbox.BaseContext(nil), DefaultHiddifyOptions(), &ReadOptions{Options: profile})
+		if err != nil {
+			t.Fatal(test.link, err)
+		}
+		hops := 0
+		for _, endpoint := range built.Endpoints {
+			opts, ok := endpoint.Options.(*option.WARPEndpointOptions)
+			if !ok {
+				continue
+			}
+			hops++
+			want := test.first
+			if opts.Detour.Tag != "" {
+				want = none
+			}
+			if !reflect.DeepEqual(opts.Noise, want) {
+				t.Errorf("%s: noise of %s (detour %q) is %+v, want %+v", test.link, endpoint.Tag, opts.Detour, opts.Noise, want)
+			}
+		}
+		if hops != test.hops {
+			t.Errorf("%s: %d warp endpoints, want %d", test.link, hops, test.hops)
+		}
+	}
+}
+
+// a MASQUE tunnel to WARP shows that it carries data before it counts as connected, in every way it
+// gets into the config, unless the link turns that off; WireGuard and AmneziaWG get no masque block
+func TestWarpMasqueDataCheck(t *testing.T) {
+	for _, test := range []struct {
+		link        string
+		masque, off bool
+	}{
+		{link: "warp://id@auto?mode=masque#a", masque: true},
+		{link: "warp://id@auto?mode=auto#a", masque: true},
+		{link: "aether://?protocol=masque#a", masque: true},
+		{link: "aether://?protocol=masque&data_check=0#a", masque: true, off: true},
+		{link: "warp://id@auto?mode=wg#a"},
+		{link: "warp://id@auto?mode=awg#a"},
+	} {
+		parsed, err := ParseConfig(libbox.BaseContext(nil), &ReadOptions{Content: test.link}, false, DefaultHiddifyOptions(), false)
+		if err != nil {
+			t.Fatal(test.link, err)
+		}
+		built, err := BuildConfig(libbox.BaseContext(nil), DefaultHiddifyOptions(), &ReadOptions{Options: parsed})
+		if err != nil {
+			t.Fatal(test.link, err)
+		}
+		found := false
+		for _, endpoint := range built.Endpoints {
+			options, ok := endpoint.Options.(*option.WARPEndpointOptions)
+			if !ok {
+				continue
+			}
+			found = true
+			if options.MASQUE.IsEnabled() != test.masque {
+				t.Fatalf("%s: masque %+v", test.link, options.MASQUE)
+			}
+			if test.masque && (options.MASQUE.DataCheck == nil || options.MASQUE.DataCheck.Enabled == test.off || options.MASQUE.StallTimeout == 0) {
+				t.Fatalf("%s: %+v", test.link, options.MASQUE.MASQUEConnectOptions)
+			}
+		}
+		if !found {
+			t.Fatal(test.link, ": no warp endpoint")
+		}
+	}
+
+	hop := chainWarpEndpoint("hop", ChainStatusUnblocker, ChainWarpOptions{}, "", ChainModeWarpAuto)
+	checkWarpMasqueData([]option.Endpoint{hop})
+	if masque := hop.Options.(*option.WARPEndpointOptions).MASQUE; masque.DataCheck == nil || !masque.DataCheck.Enabled {
+		t.Fatalf("hop %+v", masque)
 	}
 }

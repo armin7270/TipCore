@@ -18,12 +18,16 @@ var testOptions = Options{
 	},
 	TunInterface: "hiddify-tun",
 	Marks:        []uint32{0x4869, 0x2024},
+	TunnelMark:   0x2023,
 }
 
 func TestPfRules(t *testing.T) {
 	rules := pfRules(testOptions)
+	// only what others may open to this machine passes without state: a connection of root that was open before
+	// the rule must not, and the server's answers need the state to come in past rules of the user's own
 	want := []string{
 		"pass out quick on lo0 all # loopback",
+		"pass out quick on lo0 all no state # loopback, connections opened from there or before",
 		"pass out quick inet from 172.19.0.0/28 to any # tunnel",
 		"pass out quick inet6 from fdfe:dcba:9876::/126 to any # tunnel",
 		"pass out quick proto { tcp udp } all user root # core",
@@ -31,7 +35,9 @@ func TestPfRules(t *testing.T) {
 		"pass out quick inet6 proto udp from any port 546 to any port 547 # dhcpv6",
 		"pass out quick inet6 proto icmp6 from any to any icmp6-type { 133 134 135 136 137 } # neighbour discovery",
 		"pass out quick inet from any to { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16, 224.0.0.0/4, 255.255.255.255/32 } # local network",
+		"pass out quick inet from any to { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16, 224.0.0.0/4, 255.255.255.255/32 } no state # local network, connections opened from there or before",
 		"pass out quick inet6 from any to { fe80::/10, fc00::/7, ff00::/8 } # local network",
+		"pass out quick inet6 from any to { fe80::/10, fc00::/7, ff00::/8 } no state # local network, connections opened from there or before",
 	}
 	lines := strings.Split(strings.TrimSpace(rules), "\n")
 	if lines[0][0] != '#' || lines[len(lines)-1] != "block drop out quick all" {
@@ -62,17 +68,24 @@ func TestPfParsing(t *testing.T) {
 }
 
 func TestNftRuleset(t *testing.T) {
-	var output, forward []string
+	var output, forward, postrouting []string
 	for _, rule := range nftRules(testOptions) {
-		if rule.chain == "output" {
+		switch rule.chain {
+		case "output":
 			output = append(output, rule.String())
-		} else {
+		case "forward":
 			forward = append(forward, rule.String())
+		case "postrouting":
+			postrouting = append(postrouting, rule.String())
 		}
 	}
 	wantOutput := []string{
 		`oifname "lo" accept`,
+		// what auto_redirect sent to its port or marked, whose first route was by another interface
+		`meta nfproto ipv4 ip daddr 127.0.0.0/8 accept`,
+		`meta nfproto ipv6 ip6 daddr ::1/128 accept`,
 		`oifname "hiddify-tun" accept`,
+		`meta mark 0x2023 accept`,
 		`meta mark 0x4869 accept`,
 		`meta mark 0x2024 accept`,
 		`meta nfproto ipv4 meta l4proto udp th sport 68 th dport 67 accept`,
@@ -98,13 +111,21 @@ func TestNftRuleset(t *testing.T) {
 	if len(forward) != 2+len(lanPrefixes) || forward[0] != `iifname "hiddify-tun" accept` || forward[1] != `oifname "hiddify-tun" accept` {
 		t.Fatalf("forward chain:\n%s", strings.Join(forward, "\n"))
 	}
+	// what auto_redirect marked for the TUN leaves by no other interface, once the TUN is gone
+	if len(postrouting) != 1 || postrouting[0] != `oifname != "hiddify-tun" oifname != "lo" meta mark 0x2023 drop` {
+		t.Fatalf("postrouting chain:\n%s", strings.Join(postrouting, "\n"))
+	}
 	ruleset := nftRuleset(Options{})
 	if !strings.Contains(ruleset, "type filter hook output priority filter; policy drop;") ||
-		!strings.Contains(ruleset, "type filter hook forward priority filter; policy drop;") {
+		!strings.Contains(ruleset, "type filter hook forward priority filter; policy drop;") ||
+		!strings.Contains(ruleset, "type filter hook postrouting priority filter; policy accept;") {
 		t.Fatalf("chains do not drop:\n%s", ruleset)
 	}
 	// no LAN, no TUN name: only loopback, DHCP and neighbour discovery pass, nothing is forwarded
-	if strings.Contains(ruleset, "daddr") || strings.Contains(ruleset, "iifname") {
+	for _, prefix := range loopbackPrefixes {
+		ruleset = strings.Replace(ruleset, "daddr "+prefix.String(), "", 1)
+	}
+	if strings.Contains(ruleset, "daddr") || strings.Contains(ruleset, "iifname") || strings.Contains(ruleset, "mark") {
 		t.Fatalf("passes nothing asked for:\n%s", ruleset)
 	}
 }

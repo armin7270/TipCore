@@ -47,6 +47,10 @@ type HiddifyOptions struct {
 	// answer their first ping; 0 or -1 runs them all. The profile sets it, from its `keep-top`
 	// header or the user's choice.
 	KeepTop int `json:"keep-top,omitempty" overridable:"true"`
+	// KeepTopMax, above 0, is the most proxies KeepTopAnswering runs: the first so many that answer, and the
+	// test stops there; when no more than that are in the profile, every one that answers. It says nothing of
+	// the other values of KeepTop.
+	KeepTopMax int `json:"keep-top-max,omitempty"`
 	// KeepTopQuick lets keep top pick before every proxy has its first ping: once the proxies
 	// still to test were slower in their last ping, and every one without a ping of the last day
 	// has been tested (see hcore's pickTopEarly).
@@ -61,16 +65,27 @@ type HiddifyOptions struct {
 	// KeepTopCountries, when set, keeps only proxies of these countries (two-letter codes), by
 	// where their IP is, else by the flag in their name; with keep-top 0 or -1, all of them.
 	KeepTopCountries []string `json:"keep-top-countries,omitempty"`
+	// KeepTopSameCountry keeps only proxies whose server is in the country of their exit, by where
+	// their IPs are (sing-box keep_top.same_country); with keep-top 0 or -1, all of them.
+	KeepTopSameCountry bool `json:"keep-top-same-country,omitempty"`
 	// KeepTopProtocols, when set, runs only the profile's proxies of these protocols (sing-box
 	// types: vless, hysteria2, ...), and KeepTopTransports only those of these transports (tcp, ws,
 	// grpc, xhttp, ..., see ProxyTransport); the others are dropped from the config, whatever keep
-	// top does with the rest. None of them left, they all run (see KindProxies).
+	// top does with the rest. A protocol with no transport of its own (shadowsocks, hysteria2, ...)
+	// stays when KeepTopProtocols names it, whatever the transports. None of them left, they all run
+	// (see KindProxies).
 	KeepTopProtocols  []string `json:"keep-top-protocols,omitempty"`
 	KeepTopTransports []string `json:"keep-top-transports,omitempty"`
 	// KeepTopSecurity, when set, runs only the profile's proxies of this security: "reality" or
-	// "tls" (ProxySecurity); a proxy with no security of its own to choose is of none. Like the
+	// "tls" (ProxySecurity); a proxy with no security of its own to choose is of none, and
+	// stays only when KeepTopProtocols names its protocol. Like the
 	// protocols and transports, the others are dropped, and none left, they all run.
 	KeepTopSecurity []string `json:"keep-top-security,omitempty"`
+	// KeepTopPorts, when set, runs only the profile's proxies whose server is on one of these ports
+	// (ProxyPort); one with no single port (WARP, port hopping) is on none, and stays only when
+	// KeepTopProtocols names its protocol. Like the protocols and transports, the others are
+	// dropped, and none left, they all run.
+	KeepTopPorts []int `json:"keep-top-ports,omitempty"`
 	// KeepTopMaxPing, above 0, is the user's ping limit in milliseconds: keep top keeps only the
 	// proxies that answer within it (sing-box keep_top.max_delay), the slower ones rest like dead
 	// ones. With keep-top 0 or -1, it keeps all that are fast enough.
@@ -100,6 +115,8 @@ type HiddifyOptions struct {
 	// GeoIPPath        string      `json:"geoip-path"`
 	// GeoSitePath      string      `json:"geosite-path"`
 	Rules []Rule `json:"rules,omitempty" overridable:"true"`
+	// StrictProxyFilter blocks a filtered proxy rule when its filter cannot be applied.
+	StrictProxyFilter bool `json:"strict-proxy-filter,omitempty"`
 	// the app's rule list; when set it replaces block-ads, bypass-lan and the region rules
 	RouteRule *RouteRuleOptions `json:"route-rule,omitempty"`
 	Warp      WarpOptions       `json:"warp,omitempty"`
@@ -128,6 +145,12 @@ type HiddifyOptions struct {
 type DNSOptions struct {
 	RemoteDnsAddress        string                `json:"remote-dns-address,omitempty" overridable:"true"`
 	RemoteDnsDomainStrategy option.DomainStrategy `json:"remote-dns-domain-strategy,omitempty" overridable:"true"`
+	// RemoteDnsOnly asks only the server at RemoteDnsAddress for the names of what goes through the
+	// proxy: the remote DNS group has no fallback, so while that server does not answer, names do
+	// not resolve. Its own name, when it has one, is still looked up at dns-remote-fallback, through
+	// the proxy. The direct DNS keeps its fallbacks: it finds the proxies' own servers. Not
+	// overridable: a subscription cannot switch it on or off.
+	RemoteDnsOnly           bool                  `json:"remote-dns-only,omitempty"`
 	DirectDnsAddress        string                `json:"direct-dns-address,omitempty" overridable:"true"`
 	DirectDnsDomainStrategy option.DomainStrategy `json:"direct-dns-domain-strategy,omitempty" overridable:"true"`
 	IndependentDNSCache     bool                  `json:"independent-dns-cache,omitempty"`
@@ -167,7 +190,8 @@ type InboundOptions struct {
 	LocalProxyInVpn bool `json:"local-proxy-in-vpn,omitempty"`
 	// AppProxyPort and AppProxySecret open, in VPN mode, a port on loopback for the app itself,
 	// asking for AppProxySecret (user "hiddify"): Android leaves the app outside its VPN, and the
-	// app's own checks (the leak test) go through the core by it. Off unless both are set.
+	// app's own checks (the leak test) go through the core by it. Elsewhere the app sets it with
+	// DefaultOutbound "block", for its downloads (appPortRule). Off unless both are set.
 	AppProxyPort   uint16 `json:"app-proxy-port,omitempty"`
 	AppProxySecret string `json:"app-proxy-secret,omitempty"`
 	MTU            uint32 `json:"mtu,omitempty"`
@@ -259,7 +283,8 @@ type RouteOptions struct {
 	UnownedTun string `json:"unowned-tun,omitempty"`
 	// DefaultOutbound is where the traffic no rule matches goes (route.final): "" or "proxy" for
 	// the main proxy, "direct" to send it out directly, so only the rules' traffic uses the proxy,
-	// e.g. a few apps by process name (hiddify-app#2979). Names are still resolved by the remote
+	// e.g. a few apps by process name (hiddify-app#2979), "block" to refuse it, so only the rules'
+	// traffic connects (hiddify-app#3079; see blockUnmatchedRule). Names are still resolved by the remote
 	// DNS: the system resolver asks for every app, so a DNS rule cannot tell the apps apart, and a
 	// poisoned direct answer would break the apps sent through the proxy. Not overridable.
 	DefaultOutbound string `json:"default-outbound,omitempty"`
@@ -270,20 +295,29 @@ type RouteOptions struct {
 }
 
 type TLSTricks struct {
-	EnableFragment bool   `json:"enable-fragment,omitempty" overridable:"true"`
-	FragmentSize   string `json:"fragment-size,omitempty" overridable:"true"`
-	FragmentSleep  string `json:"fragment-sleep,omitempty" overridable:"true"`
-	MixedSNICase   bool   `json:"mixed-sni-case,omitempty" overridable:"true"`
-	EnablePadding  bool   `json:"enable-padding,omitempty" overridable:"true"`
-	PaddingSize    string `json:"padding-size,omitempty" overridable:"true"`
+	EnableFragment bool `json:"enable-fragment,omitempty" overridable:"true"`
+	// FragmentPackets is what is fragmented: "tlshello" (the default) only the TLS ClientHello, a
+	// range such as "1-3" the first to the third write of the connection, whatever they carry.
+	// "sni" sends the ClientHello in pieces of FragmentSize up to the end of the server name and the
+	// rest in one write, with sleeps of at most FragmentMaxDelay together.
+	FragmentPackets string `json:"fragment-packets,omitempty" overridable:"true"`
+	FragmentSize    string `json:"fragment-size,omitempty" overridable:"true"`
+	FragmentSleep   string `json:"fragment-sleep,omitempty" overridable:"true"`
+	// FragmentMaxDelay is in milliseconds and only for "sni"; 0 is sing-box's default (150).
+	FragmentMaxDelay int64  `json:"fragment-max-delay,omitempty" overridable:"true"`
+	MixedSNICase     bool   `json:"mixed-sni-case,omitempty" overridable:"true"`
+	EnablePadding    bool   `json:"enable-padding,omitempty" overridable:"true"`
+	PaddingSize      string `json:"padding-size,omitempty" overridable:"true"`
 	// SpoofSNI sends a fake ClientHello with this (allowed) server name before the real one, on
 	// every TLS-over-TCP proxy that is not REALITY and has no spoof of its own from its link (see
-	// patchOutboundTLSSpoof). Every method but fake-ttl needs raw packets, that is
-	// administrator/root rights; fake-ttl needs none, but works only on Linux and Android.
+	// patchOutboundTLSSpoof). The wrong-* methods need raw packets, that is
+	// administrator/root rights; fake-ttl needs none, but works only on Linux and Android; embed
+	// needs none and works on every system, iOS too.
 	SpoofSNI string `json:"spoof-sni,omitempty" overridable:"true"`
 	// SpoofMethod is how the server is kept from taking the fake ClientHello: wrong-sequence,
 	// wrong-checksum, wrong-ack, wrong-md5 or wrong-timestamp make it drop the fake; fake-ttl sends
-	// it with a TTL too small to reach the server (SpoofTTL).
+	// it with a TTL too small to reach the server (SpoofTTL); embed puts it inside the real
+	// ClientHello, as an extension the server ignores.
 	SpoofMethod string `json:"spoof-method,omitempty" overridable:"true"`
 	// SpoofTTL is the TTL of the fake with fake-ttl, 1 to 255; 0 is sing-box's default (8). It must
 	// be smaller than the number of hops to the server, or the server gets the fake.
@@ -314,7 +348,8 @@ type WarpOptions struct {
 
 func DefaultHiddifyOptions() *HiddifyOptions {
 	return &HiddifyOptions{
-		EnableNTP: true,
+		StrictProxyFilter: false,
+		EnableNTP:         true,
 		DNSOptions: DNSOptions{
 			RemoteDnsAddress:        "1.1.1.1",
 			RemoteDnsDomainStrategy: option.DomainStrategy(C.DomainStrategyAsIS),
@@ -369,13 +404,14 @@ func DefaultHiddifyOptions() *HiddifyOptions {
 			Protocol:   "h2mux",
 		},
 		TLSTricks: TLSTricks{
-			EnableFragment: false,
-			FragmentSize:   "10-100",
-			FragmentSleep:  "50-200",
-			MixedSNICase:   false,
-			EnablePadding:  false,
-			PaddingSize:    "1200-1500",
-			SpoofMethod:    "wrong-sequence",
+			EnableFragment:  false,
+			FragmentPackets: "tlshello",
+			FragmentSize:    "10-100",
+			FragmentSleep:   "50-200",
+			MixedSNICase:    false,
+			EnablePadding:   false,
+			PaddingSize:     "1200-1500",
+			SpoofMethod:     "wrong-sequence",
 		},
 		UseXrayCoreWhenPossible: false,
 	}

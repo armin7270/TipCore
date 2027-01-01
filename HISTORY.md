@@ -5,8 +5,230 @@ Changelog
 (unreleased)
 ------------
 
+Added
+~~~~~
+- Hysteria2 with the obfuscation `webrtc`, which looks like a browser's video call: from links (`obfs=webrtc&obfs-password=`), Clash configs and
+  sing-box JSON, for servers of mihomo, Aetheria and Hiddify (hiddify-sing-box/docs/hiddify/features/protocols/hysteria2-webrtc.en.md).
+- Xray-core 26.12.31. The new finalmask `tsudoku` hides the traffic of Hysteria2 and other protocols; a server needs the same mask, Xray's or
+  Hiddify's. `sudoku`, which Xray took out, still works with older servers. XDRIVE can keep its data in a database (MySQL, PostgreSQL, Redis), and
+  reads the new form of its S3 settings next to the old one.
+- With a Firefox or Safari fingerprint XHTTP looks like that browser inside the TLS too, as in Xray 26.12.31. It looked like Chrome.
+- The finalmask `decoy222` is that of patterniha's Xray-core 26.12.30: it measures the distance to a server better, `embed` looks for a TTL that
+  works and tries again, and a connection that the filter stopped is closed after some seconds, so that the app can open a new one.
+- `spoof-method` can be `embed`: the SNI spoof's fake ClientHello is inside the real one, so it needs no root and works on every
+  system, iOS too. It is the finalmask `decoy222` with `embed` (hiddify-app #3212).
+- Xray configs with GFW-knocker's `tlsSettings.sniSpoof` (methods `ghost` and `decoy`) or `sockopt.tcpReset` are read: they become the
+  finalmasks `ghost`, `decoy222` and `tcp-reset`, which a link can have in `fm=` too. `tcp-reset` works on Linux and Android only and is slow
+  to open (hiddify-sing-box/docs/hiddify/features/transports/finalmask.en.md) (#316).
+- The finalmask `noise` of GFW-knocker's Xray configs is read in full: `gen` (`stun`, `sip`, `rtp`, `srtp`, `quicinit`, `quic`, `quicv1`) makes the start of
+  a UDP flow look like a call or QUIC, and `count` sends several packets. `wireguard://` links take every `wnoise` of it, and `masque://` links too.
+  A `sniSpoof` method that is not known is told in the proxy's details; the proxy used its real server name and nothing told it (#317).
+- WireGuard `port_rotation` (`wrotation` in GFW-knocker's Xray-core and in links): after that many packets the tunnel goes on from a new local
+  port, for filters that cut long UDP flows (hiddify-sing-box/docs/hiddify/features/protocols/wireguard-hiddify.en.md) (#317).
+- MASQUE over HTTP/2 can send the ClientHello of a browser (`fp=` of a `masque://` link), and hides its server name with the finalmask `ghost` or
+  `decoy222` (#317).
+- A `masque-server` endpoint takes the clients made for WARP, known by their key: `private_key` and `users[].public_key`
+  (hiddify-sing-box/docs/hiddify/features/protocols/warp-masque.en.md) (#317).
+- The finalmask `tcp-reset` works on Windows, when Npcap is installed (#317).
+- WireGuard and MASQUE outbounds of an Xray JSON config are read. They were left out (#317).
+- `HiddifyCli srun` applies a changed config on `SIGHUP` without a restart where it can. A change of only the users of an inbound
+  or an OpenVPN server, or of the peers of a WireGuard or AmneziaWG server, cuts nobody else: a removed user is disconnected, a new
+  one can connect, and the others keep their connections. What cannot be changed that way restarts as before
+  (hiddify-sing-box/docs/hiddify/features/live-users.en.md).
+- `HiddifyCli srun --state-file FILE` writes how often the service started, applied a config without a restart, and refused one, and
+  why, so the program that sends `SIGHUP` knows what it did.
+- `HiddifyCli scheck -c FILE` checks a config of `srun` without running it.
+- `fragment-packets` can be `sni`: the TLS ClientHello goes out in small pieces up to the end of the server name and the rest in
+  one write, with pauses of at most `fragment-max-delay` milliseconds together (150 when unset). A proxy can have it for itself
+  with the finalmask `sni-fragment` (#304).
+- `keep-top-ports`: only the profile's proxies whose server is on one of these ports run. One with no single port (WARP,
+  port hopping) stays only when `keep-top-protocols` names its protocol. The hop's `profile.filter` has it too.
+- A domain rule with a proxy filter can set `proxy_dns` to an IP-based resolver such as `https://192.0.2.1:7443/dns-query`.
+  Only that resolver answers the rule's names for the apps, through the filtered proxy. An unavailable filter blocks the
+  rule and refuses its DNS queries. A rule with any other condition, or fake DNS, makes it an error at start (#303).
+- Set `strict-proxy-filter` to block traffic when a nonempty proxy filter is invalid, matches no proxy or cannot
+  apply under the extra security chain. Matching DNS rules return REFUSED. By default these rules still use the main proxy (#303).
+- `openconnect://` links take `secret` (the camouflage secret of an ocserv) and `bmtu` (the MTU of the network under the tunnel); the
+  endpoint has `camouflage_secret` (hiddify-app #3175).
+- `keep-top-max`: with `keep-top` -2 (the working proxies), no more than this many run: the first that answer, and the test
+  stops there. The hop's `profile.filter` has it too (hiddify-app #3169).
+- The extra security and unblocker hop has a filter of its own for the profile it takes its proxies from:
+  `profile.filter`, with the keys of a profile's filter (`keep-top`, `keep-top-max-ping`, `keep-tags`, `keep-names`, ...).
+  The main profile's filter and keep top no longer touch the hop's proxies when it is sent (hiddify-app #3166).
+- `OutboundInfo.transfer_check` tells what the automatic transfer check last found of a proxy, how long its transfers
+  took and when it ran (hiddify-app #3157).
+- The proxies that worked in a profile are remembered while another one is used, and tested first when it is used
+  again, also those whose last test failed (hiddify-app #3149).
+- Links with patterniha's `dialMode=Decoy222.<mode>` are read: a decoy ClientHello that names an allowed site goes first and is
+  lost before the server (hiddify-sing-box/docs/hiddify/features/transports/finalmask.en.md). On iOS and macOS the decoy is
+  inside the ClientHello.
+- `Parse` tells the name of every link left out too (`SkippedLink.name`), not only its number and reason.
+- `TagInProfile` tells the tag a running proxy has in its profile as saved, which an update may have renamed
+  (hiddify-app #3154).
+- `keep-top-same-country` (off by default): keep top keeps only the proxies whose server is in the country of
+  their exit, and the automatic modes choose among those (hiddify-app #3092).
+- `mend` on a proxy and on its server repairs what the line loses, over UDP and TCP. Off unless it is set
+  (hiddify-sing-box/docs/hiddify/features/transports/mend.en.md).
+- `aether://` links take `ifpm`, `ifp`, `ifps` and `ifpd`, as `warp://` ones do: the noise of the WireGuard hop
+  that the network sees (hiddify-app #3069).
+- `disable-connection-id` for a WARP over MASQUE hop: WARP sends a QUIC connection ID now, as Cloudflare's
+  own client does, and this turns it off.
+- `remote-dns-only` (off by default): only the user's remote DNS server answers the names of what goes
+  through the proxy, with no fallback server (hiddify-app #3058).
+- `default-outbound`: `block` refuses the traffic no routing rule matches, so only what the rules send to
+  the proxy or direct connects (hiddify-app #3079).
+- `openconnect://` links (Cisco AnyConnect, ocserv, GlobalProtect, Fortinet, F5, Pulse, Juniper), and an OpenConnect server
+  tells why it cannot sign in: a wrong or missing password, a group or a one-time code, an untrusted certificate (hiddify-app #3102).
+- A VPN server that asks for a one-time code, a group or another choice during the login (OpenConnect, OpenVPN) shows its
+  form to the app (`OutboundInfo.auth_challenge`), which answers with `AnswerAuthChallenge` (hiddify-app #3119).
+- A VPN server with single sign-on (AnyConnect, GlobalProtect, Fortinet, F5) gives the app the page to sign in on
+  (`AuthChallenge.browser`); `SignInProxy` is the way out for that page while the VPN waits for it (hiddify-app #3132).
+- `zedsecure://` links of an IKEv2 server are imported (user name and password, pre-shared key, or a
+  certificate that is in the link), and `ssh://user,password,@host:port` ones (hiddify-core #256).
+- The service check asks Amazon Web Services too: whether aws.amazon.com and the console's sign-in page open
+  through the proxy; only one of them is partly (#282).
+- The service check asks LinkedIn too: whether www.linkedin.com opens through the proxy or turns its address away (#300).
+- `SetConnectionListener` in the native API: the packet tunnel hears the running connection's state, ping and
+  proxy as they change, so the iOS widget follows them with the app closed (hiddify-app #3110).
+- The full proxies list names the members each group uses now (`OutboundGroup.in_use`), so the app marks the servers in use
+  behind the automatic modes (hiddify-app #3150).
+
+Fixed
+~~~~~
+- MASQUE to a server that is not Cloudflare's (a `masque://` link or an Xray config) connects to that server over HTTP/2 too, and
+  over IPv6 when it has only such an address. HTTP/2 went to Cloudflare's address and never connected. The WARP scanner is off for it (#317).
+- A finalmask `ghost`, `decoy222` or `tcp-reset` that can not be used, such as a strict `tcp-reset` outside Linux and Android, is
+  left out alone and named in `field_errors`. It took the other masks of the `fm` along, and the proxy connected with the real
+  server name that a `ghost` hides (#316).
+- Android: "Memory limit" holds the VPN also after the app opened when the tile or always-on had started it, and a large
+  footprint is logged once a minute (hiddify-app #3214).
+- A Go memory limit of 128 MB or more no longer shrinks the windows of yamux, smux and h2mux (hiddify-app #3214).
+- A link with an optional field that can not be read (`fm`, `dialMode`, `quicParams`) is no longer left out of the profile: its
+  server runs without the field. `OutboundInfo.field_errors` names each such field, also the XHTTP `extra`, with the reason
+  (hiddify-app #3201).
+- A proxy that a subscription or an added profile lists again (the same name, options and hops) is read once. The same server
+  under another name stays; `drop-duplicates` leaves it out. A profile saved before loses its repeats at its next update.
+  An answer that only repeats its servers is no longer taken for having more of them, when the answers to different clients
+  are compared (hiddify-app #3197).
+- The lines of the core's log file (`data/box.log`) have their time, so a report can be read next to the app's own logs
+  (hiddify-app #3198).
+- iOS: a VPN that runs is not reported as crashed when an old run of the other mode (with or without mTLS) had ended.
+- A start does not hang on a lazy WireGuard endpoint that is named by its peer and goes through a peer of another one.
+- A database that fails while the last start request is saved does not end the core and its connection.
+- A `warp` endpoint in mode `Auto`, in any case, keeps the port of its WireGuard peer and searches MASQUE's own ports.
+- A WARP endpoint is not shown as ready after a restart before data came through its new tunnel.
+- Nobody in a call can fill the memory with the parts of one unfinished message.
+- A wrong setting of an inbound's `finalmask` fails the start, instead of closing the port at the first connection.
+- A dial through `mend` that is cancelled as it connects leaves no connection open.
+- Building profiles at the same time could give one the other profile's extra security hop or crash the core when a connection test address had no usable DNS result.
+- DNSTT works with VayDNS servers v0.4.0 for every record type, also the new `private`, `https`, `ptr` and numbers: with any but
+  `txt`, every resolver failed its test. The client is VayDNS v0.4.0, whose tunnel connects again by itself.
+- Hiddify Manager's XHTTP links connect when the panel's mux setting is on: they are for an Xray server (`core=xray`), which has
+  no sing-box multiplex. `muxpad=True` in a link turns the padding on (hiddify-app #3100). Update the subscription, or add the link again.
+- Canceling an HTTPS subscription download or a service check no longer races with the TLS handshake.
+- The "highest speed" goal no longer stops videos on a weak line: its speed check leaves the line to the user between its downloads, and
+  ends when the network changes or the device sleeps. It downloaded without a pause after every test, since 6.2.2.b4 twice as often (hiddify-app #3178).
+- The automatic modes go back to the fastest server 30 seconds after a network change. They could stay on a slow one until the next
+  test, 10 minutes by default (found with hiddify-app #3178).
+- A sleeping phone no longer tests every server each time its network changes, which on a poor mobile line could keep its radio on. They
+  are tested once after it wakes, also when none worked before it slept (found with hiddify-app #3176).
+- An XHTTP link whose download server uses REALITY with the newer Xray name of the public key (`password` in place of
+  `publicKey`) is imported. It was refused with "invalid public_key".
+- With a subscription of thousands of proxies and a rule with a proxy filter, a start and a stop no longer hang for minutes,
+  and the app no longer tells of a crash for it (hiddify-app #3163).
+- The first connections of the automatic modes go through another server when the first one is down. They failed until the
+  first test ended (hiddify-app #3145).
+- `TagInProfile` finds the proxies of a chain hop too, after an update of the hop's profile (hiddify-app #3154).
+- The saved test results no longer tell the names and addresses of the servers of deleted and encrypted profiles, and fewer
+  are kept on iOS, where memory is short.
+- A start does not wait until the disk has saved what was started, which took seconds on a slow disk and held a Stop back too.
+- A profile shared with an opening password is read as the body of a subscription link too, bare or disguised: `Parse` opens it
+  with the HWID or `password`, and answers `need_password` without them. It was refused as "not a link" (hiddify-app #3185).
+- A profile shared with "Lock: All" and no opening password is read again when it was disguised, and as the body of a
+  subscription link, bare or disguised. It was refused as "not a link" (hiddify-app #3155).
+- The Unblocker no longer shows as not connected for up to 10 minutes after one lost ping, while the servers behind it answer
+  through it: it is tested a second time before it counts as failed, and again once something is answered through it
+  (hiddify-app #3152).
+- After the internet was gone and came back, the automatic modes find a working server within seconds. When the one in use did not
+  come back, nothing went through for up to 10 minutes, or until the user connected again (hiddify-app #3145).
+- The automatic modes no longer start on a message of the subscription (the traffic and days left, as a proxy on port 1 or
+  0.0.0.0): the first connections were lost to it. It stays in the list (hiddify-app #3145).
+- A server that answers nothing is found, and a site goes through another one, also when the app gives up before 6 seconds
+  (hiddify-app #3145).
+- Soar connected with a good ping, and Telegram and most sites did not open, where the network passes only short DNS names:
+  its confirmations of what had arrived left no room for data. It also finds the longest names that pass now, so it
+  carries more, and new connections and the lookups of names no longer wait behind all others.
+- A Soar profile that connected opened no site (hiddify-app #3136). Each lookup asked up to seven DNS servers half a second
+  apart, most on ports a Soar server refuses, which filled the tunnel; now DoH is asked right after the user's own server, and the
+  others only when these stay silent (DNSTT and MasterDNS too). And names resolve as soon as the tunnel is up: they waited half a
+  minute when no app connected by address.
+- One DNS over HTTPS query that ran out of time no longer interrupts the others on its connection.
+- An encrypted text that needs no password no longer asks for one now and then.
+- The core crashed, and the VPN with it, when an XHTTP connection was made while another one was dialled: an XHTTP
+  server with ECH whose key came from the remote DNS server, or one XHTTP server behind another (hiddify-app #3123).
+- The automatic modes no longer leave a server, or show it as lost, because five connections or sites failed through it: it
+  is tested in the background with those sites, stays in use meanwhile, and is left only if that test fails.
+- The automatic modes leave a server that loses a part of its connections and carries the others, 5 of the last 20. Its
+  ping looked good and it stayed in use for minutes, while each connection it lost waited 4 seconds for another server
+  (hiddify-app #3128).
+- Failed connections no longer have a server pinged again and again: such tests are at least 30 seconds apart. And a server is
+  shown as not responding only when its test has failed, not while a slow one still runs.
+- Psiphon as the Unblocker searches for a new way when its tunnel is lost and does not come back within 30 seconds. It
+  stayed dead until the Unblocker, or the connection, was turned off and on.
+- One link whose settings cannot be stored, such as `hysteria2://` with an unknown `obfs`, no longer makes the whole
+  subscription fail: it is left out, and `Parse` tells the number and reason of every link left out (#284).
+- The reason a link is left out shows no value of the link but the kind that is not known.
+- OpenConnect: a server the user trusts that changed its key says the new fingerprint, so the user can be asked again.
+- An update of a profile no longer takes two proxies with one server for each other when they connect through different
+  ones: the chosen one went through the wrong country.
+- A link with very many parameters, or a Clash config with a thousand proxies through one group, no longer holds up the
+  reading for minutes.
+- Clash: a `dialer-proxy` may name a relay group, or one with `include-all` and a filter; names such as `lowest`, `balance` or
+  `direct` no longer break the profile.
+- The route test no longer says that UDP to a port other than 443 is stopped by Block QUIC.
+- A Clash proxy of any type connects through its `dialer-proxy`: only WireGuard did, and the others connected straight
+  to their server, which saw the user's address. A group there stands for its first proxy that can be used. A relay
+  group goes through its proxies in their order, not turned around.
+- A server of an Xray JSON connects through its `dialerProxy` or `proxySettings` proxy, which was dropped: it connected
+  straight, and saw the user's address. One whose hop is not there is left out, and told.
+- A Clash proxy that can not be read (an unknown type, a wrong value) no longer refuses the whole profile: it
+  is left out, with what connects through it, and the app tells how many and why. The servers of an Xray JSON
+  that can not be read, which were dropped silently, are told too (#287).
+- `keep-top-protocols` with `keep-top-transports` or `keep-top-security`: a chosen protocol that has no
+  transport or security of its own (Shadowsocks, Hysteria2, WireGuard, ...) is kept, not dropped
+  (hiddify-app #3087).
+- The system resolver, the last one of the direct DNS group, stays the last one after it answered, and its
+  answers are asked for again after 5 minutes, not kept for the whole run. That is done in the background: on a
+  network that blocks the public DNS servers the connections do not wait for it (hiddify-app #3128).
+- `default-outbound` `block` no longer refuses the app's own downloads: what comes in by `app-proxy-port`
+  goes to the proxy.
+- The servers behind the Unblocker's WARP that failed while it was away are tested again as soon as it is back; they
+  stayed failed until the next regular test (hiddify-app #3089).
+- iOS: an update of a long subscription that brought nothing new no longer restarts the VPN.
+- `tls-tricks.fragment-packets`: `1-1` to `1-5` fragment the first packets of a connection; only the TLS
+  ClientHello was fragmented, whatever was chosen (hiddify-core #288).
+- The TLS fragment and the mixed-case SNI also apply to VLESS, VMess, Trojan, AnyTLS and HTTP proxies with
+  TLS right on TCP; they were left out of every proxy without a transport (hiddify-core #288).
+
+Security
+~~~~~~~~
+- A profile or a config can not run a program on the device any more. It could name one, with its arguments, as the
+  Tor program or as an OpenConnect wrapper, and the core started it: as root in the desktop's VPN service.
+  Such a proxy, every Tor one (it runs the `tor` program of the system), is shown with the reason and carries
+  nothing; the SSH server of a Tailscale endpoint is turned off.
+- A profile chooses no folder of the device: the files its Tailscale network sends, Tailscale's state and Psiphon's data
+  stay in the core's own folder. They could go to any, as root in the desktop's VPN service.
+- A profile reads no file of the device: the fields that name one (`certificate_path`, `key_path`, `private_key_path`,
+  ...) are left out, and the log says so. The certificate or the key goes in the config itself (`certificate`,
+  `private_key`).
+- `HiddifyCli grpcweb` (a tool for developers) listens on this machine alone by default, and refuses other websites
+  open in the browser: it has no password, and gave its core and files to the whole network.
+
 Changed
 ~~~~~~~
+- BBR is used for everything that is sent, on systems that have it and in every QUIC protocol, unless a config says otherwise.
+- The core library is smaller with the same features: 102 MB instead of 135 MB on Android
+  arm64, 38 MB instead of 47 MB compressed, and as fast as before (docs/small-core.md)
 - The app key pair is new. Configs and links encrypted for the old public key do not
   open any more: providers encrypt them again, with the key of this version
   (`HiddifyCli config pubkey`).
@@ -18,12 +240,159 @@ Fixed
   cache had to be deleted to connect again. The left-behind start is now remembered
   until it closes: the next start waits for it before opening the cache, and a stop
   that cannot wait it out reports an error instead of a clean stop.
+- Service check, Gemini, Antigravity and NotebookLM: an address Google takes for a country where the app
+  is not offered is unknown, not available (hiddify-core #279).
+- The FilterNet report is made by FilterNet 3.0.2: it finds the router on Windows and macOS too, asks it on more ports and
+  with a ping before it calls the Wi-Fi weak, marks an unknown router as not measured without blaming the operator's access
+  network, gives Hiddify's own setting names in its snippet, and has a logo.
+- The FilterNet report no longer blames the user's Wi-Fi where it cannot find the router (Windows, macOS, phones).
+- The FilterNet report is made by FilterNet 2.6.0: a dark and light page that fits a phone, a score for each layer
+  (DNS, encrypted DNS, transport, DPI, CDN, speed), more tests of the operator's filtering, and no more report of
+  blocked ports when only one did not answer (hiddify-core #292).
+- AnyTLS without an ALPN in its profile connects to servers that insist on `h2`, `http/1.1` or `h3`; an ALPN that is set is
+  used as it is, now from `anytls://` links too, and `h3` no longer costs the browser fingerprint (hiddify-core #285).
+- The user's stop releases the kill switch's firewall also when no engine runs any more; the computer stayed offline.
+- The kill switch's firewall stays when the app or the command line stops the service's engine to start it again.
+- A reload (SIGHUP) that came while `srun` still started ended it. The start is given up for the new config now.
+- WARP over WireGuard and AmneziaWG works on lines that cut each connection to it off after some 100 KB: the session moves
+  between many of WARP's addresses.
+- gRPC and KCP need half of the memory in fast transfers, KCP with xdns a third, and VLESS encryption over XHTTP 40 % less in uploads.
+- REALITY has ML-DSA-65 keys, as Xray's; links carry them as `pqv`.
+- WARP connects by itself in about 10 seconds on lines that cut its tunnels, and downloads there several times as fast.
+- iOS: many fast uploads at once no longer break off, and KCP and XHTTP over HTTP/1.1 no longer use up the VPN's memory.
+- iOS 15: Hysteria2, TUIC, Juicity and HTTP/3 connect.
+- Smux and rmux: on a busy line a download no longer begins with a byte that nobody sent. Servers need the update too.
+- After a cut of the network, Hysteria2, WireGuard and AmneziaWG are back within 5 to 22 seconds instead of 30 to 150.
+- The first connections after a start wait for the tunnel instead of failing.
+- DNS tunnels work on lines that filter DNS by flow or by name; `masterdns://` links take `name_encoding=base32` for the
+  latter, and `smart_pool=0` turns the pool off for every DNS tunnel.
+- On a network that blocks the public DNS servers, proxies given by name connect: the network's own DNS is asked when no
+  other direct DNS server answers (hiddify-app #3081). Not yet on desktop Linux in VPN mode.
+- Linux: the kill switch's firewall no longer blocks all apps while the TUN has auto_redirect, its default:
+  it did not know what auto_redirect sends to its own port and marks for the TUN (hiddify-app #3076).
+- Uploads through our own TrustTunnel, XHTTP, HTTP and h2mux servers are no longer held to about 140 Mbit/s at 60 ms.
+- KCP and AmneziaWG need a third and an eighth of the memory in fast uploads.
+- An AmneziaWG server accepts its peers' connections without a system interface.
+- A connection that died without a word (smux, gRPC, TrustTunnel) is left after 15 to 30 seconds.
+- WARP through Psiphon no longer uses a whole CPU core when a Psiphon tunnel ends.
+- iOS: when the VPN was ended for its memory, the report says so with the last numbers, and the app offers it also when the VPN
+  did not start again. A device that restarted while memory was short is no longer reported as out of memory.
+- iOS tells how much memory the VPN may have; it is no longer a constant.
+- iOS no longer ends the VPN at 50 MB with a list of about 1,500 servers, and the core collects its memory
+  far less often there, which cost battery.
+- iOS no longer ends the VPN when another profile is chosen while connected: the core restarts with it instead
+  of keeping both in memory. So does a changed profile of a few hundred proxies or more.
+- A core that was stopped no longer keeps its proxies in memory, and a start makes them once instead of twice.
+- A core that was stopped does not stay in memory: about 30 MB after 20 starts and stops.
+- An SSTP server is tested as soon as its tunnel is up; it was shown as failed although it worked.
+- AmneziaWG with a system tunnel (`useIntegratedTun`) works on Linux.
+- An `ssh://` link without a host key (`hk=`) works: its server was refused with "parse host key"
+  (hiddify-core #256).
+- WARP registers on Android 7.0 and older, which do not know the issuer of the certificate its API has now.
+- The link and the cookies of a call are encrypted in a config protected field by field, and left out of
+  diagnostics.
+- The fixes of the projects the core builds on, up to December 2026: the list is in
+  hiddify-sing-box/docs/hiddify/bugfix/v5.en.md.
+- `remote-dns-only` with an extra security hop given by name, behind a WireGuard or OpenVPN proxy, connects:
+  the hop waited for itself. Its own name is asked of the user's DNS server through the profile alone.
+- A change of the DNS servers while connected takes effect at once: names looked up before kept the answers
+  of the old server for up to a day, also after `remote-dns-only` was turned on.
+- iOS and routers: with little memory, a download was closed after a short network outage, and downloads
+  that nobody read could stop all others for good. A paused download through smux is closed only
+  when it holds up another one.
+- A connection to your own MASQUE server is no longer dropped when that server can not reach public DNS.
+- macOS: uploads through XHTTP `packet-up` are no longer held at posts of 64 KB.
+- A subscription with few proxies is there at once again when the panel does not answer one of the
+  user agents: it was held for 10 seconds.
+- Onion sites open through a Tor proxy: a SOCKS or HTTP proxy may take two minutes to reach a site, not 15 seconds.
+- Over QUIC, an allowed site is no longer refused after a blocked one on the same address, and a download
+  that was cut is an error for the app, not an end.
+- gRPC with a browser fingerprint dials again when the server, or a firewall, went silent after TLS.
+- Calls are joined again after half a minute or more without a network.
+- An OpenVPN server that allows one session per account no longer refuses the right password after a hot
+  reload or a quick reconnect: the client says goodbye (`explicit_exit_notify`), and a login refused
+  while the server may still have the old session is tried again (hiddify-app #3060).
+- A working OpenVPN or WireGuard tunnel no longer shows as unavailable when the network blocks the direct
+  DNS: the test host is looked up through the proxy at the same time (hiddify-app #3060).
+- The speed test of the whole list shows the speeds a test of one server shows. Three servers were
+  measured at once and shared the device's link; now they connect together and are measured one
+  after the other. `SpeedTestRequest.parallel` asks for more at once (hiddify-app #3056).
+- WARP over MASQUE leaves a connection that stops carrying data within about 6 seconds, for
+  another endpoint; it took up to a minute, and then went back to the same one. Before it counts as
+  connected, it now downloads about 100 KB through the tunnel (`data_check=0` in a link turns
+  that off).
+- WARP over MASQUE connects again at once when its connection has timed out. It stayed "connected"
+  and wrote the same error to the log about 100 times a second (hiddify-app #3061).
+- The IP address and port of a `warp://` or `aether://` link are used. They were dropped, and
+  the core looked for an address of its own. For a profile that is already saved, update the
+  subscription or add the link again (#272).
+- The MASQUE handshake through Psiphon (`handshake_via` with a region, the first option of the free
+  Aether profile) connects. A port in a WARP link without an address, or in a `masque://` link, is the
+  one the scanner searches (#272).
+- AmneziaWG servers connect as soon as they answer. Each start waited 10 seconds before
+  their first test, and a server that answered late, or whose domain has a dead address,
+  could show as failed for minutes while it worked (hiddify-app #3039).
+- The first ping of any protocol shows as connected half a second sooner.
+- A long upload through XHTTP `packet-up` no longer ends in the middle, when it moves to
+  another connection to the server.
+- WireGuard and WARP no longer lose 5 seconds when they move to a fallback address.
+- `allowInsecure` of an Xray JSON config is no longer lost, so a server with a
+  self-signed certificate connects; a Hysteria2 config with it could not even be added.
+  Hysteria, Hysteria2 and TUIC links read `insecure` and `allowInsecure`, as `1` or
+  `true` (hiddify-app #3038).
+- Hysteria2 in an Xray JSON config keeps its port hopping (`udphop`), its Brutal
+  bandwidth and its other QUIC settings, and is read with any finalmask mask, or with a
+  TLS setting it has no use for, such as `minVersion` (hiddify-app #3038).
+- Hysteria2 links read the certificate pin (`pinSHA256`, or Xray's `pcs`): a server with
+  another certificate is refused, even with `insecure=1`. Hysteria links read `mport` and
+  `hop-interval`, and a Hysteria v1 link without a bandwidth is no longer refused: it gets
+  10 Mbps up and 50 down (hiddify-app #3038).
+- Hysteria2 and TUIC links keep the ECH config of `ech=`, and an empty or `false` one
+  leaves ECH off (hiddify-app #3038).
+- macOS VPN mode (tunnel service): the system DNS address is the TUN's own `172.19.0.1`
+  instead of `172.19.0.2`, whose route another VPN such as Cisco Secure Client can take
+  over after it connects, so that every DNS query timed out (hiddify-app #3033).
 - A diagnostics report no longer holds private keys of the settings, such as those of
   WARP configs kept as JSON text; anything that looks like a key is hidden
   (hiddify-app #3023).
 - iOS no longer ends the VPN after a few minutes with many XHTTP servers, as with a
   second profile for extra security: each open connection held 512 KB of memory, now
   16 KB (hiddify-app #3023).
+- XDRIVE connects to Xray 26.12.22 servers again, and one session carries all
+  connections. Over Google Drive update the client and the server together.
+- XHTTP over HTTP/2 looks like Chrome, as in Xray 26.12.22: the same settings, windows, headers
+  and priorities. `h2Params` in a link's `extra` is read (`h2_params`). One download is
+  faster: 380 to 430 Mbit/s instead of 330 at 100 ms of round trip.
+- Xray 26.12.22: the `turn` and `proxy-protocol` masks, new settings for `xmc` and `xdns`,
+  and its fixes for mKCP, XHTTP, Vision, VLESS encryption and the TLS of uTLS and REALITY.
+- iOS: downloads that an app reads slowly no longer fill the VPN's memory over XHTTP,
+  gRPC, h2mux and HTTP: 20 of them took 94 to 267 MB, now 30 to 40. The buffer of each
+  follows its speed and the free memory.
+- Four downloads that an app did not read no longer stop all other connections over the
+  HTTP transport and HTTP/2 proxies.
+- gRPC takes much less memory and is faster: ten uploads held 90 MB, now 26, which could end the
+  VPN on iOS.
+- Uploads through XHTTP `packet-up` take only the memory that makes them faster, and share it with
+  the downloads. With the limits of iOS, fifty at once took 104 MB and kept breaking; now they
+  take 38 and are faster.
+- iOS and routers: a download no longer fills a slow line with more than it can carry, and an app
+  that stops reading no longer keeps the memory of the others.
+- iOS and routers: paused videos no longer stop the downloads that go on through Hysteria2, TUIC,
+  smux (on every device) or WireGuard, and these stay within the memory. With 15 paused, ten
+  Hysteria2 downloads went from about 10 to 470 Mbit/s. On other Linux devices and Android,
+  WireGuard also needs less memory.
+- iOS: when memory runs out, the connections whose app takes nothing are closed first,
+  not every connection.
+- iOS: a new download is no longer slow (16 Mbit/s instead of about 140) while two others
+  that were fast stay open without data, and speed no longer drops to a few Mbit/s from
+  10 MB before the memory limit.
+- XDRIVE connects again after the server restarts, while apps keep connecting.
+- A profile with several MASQUE proxies no longer sends a burst of handshakes when it
+  starts, which got the route blocked in Iran for minutes (#271).
+- Mux.Cool server: a destination that does not answer no longer stops the user's other
+  connections for 5 seconds.
+- The core takes 2 MB less memory from the start: the word tables of `encodify` are
+  made when they are first used.
 - An encrypted profile no longer gives its plain config to `HiddifyCli parse` and
   `build`, to an unlock without a password, or to a user who adds a key of their own
   to a config with encrypted fields. `HiddifyCli run` no longer saves it in
@@ -92,6 +461,8 @@ Fixed
 - Turning the device off or restarting it while connected is no longer listed as
   a crash of the core: such a run is archived with `rebooted`, and
   `ListCrashReports` gives it `is_crash: false`.
+- An update of the app while connected is no longer listed as a crash either: iOS
+  ends the VPN to install it. Such a run is archived with `updated`.
 - `HiddifyCli run`: the web UI's control API asks for its secret (`web-secret`,
   `--web-secret`, or one made at each run), as the printed link says. It had
   none, so with connections from LAN allowed anyone on the network could control
@@ -111,6 +482,11 @@ New
   start (hiddify-app#3015).
 - The service check asks Discord too: whether its API answers through the proxy
   (voice calls, over UDP, are not checked) (#269).
+- The service check asks Telegram too: whether one of the servers its apps connect to
+  answers through the proxy, and whether t.me opens (voice calls, over UDP, are not
+  checked). `ServiceCheckStep.method` tells a POST from a GET (#275).
+- The service check asks Perplexity too: whether its site answers through the proxy, or
+  its API where Cloudflare challenges the browser first (#278).
 - A wrong device clock is corrected from a time server (`enable-ntp`, on by
   default): after the start, so an unreachable server does not hold it up. The
   correction is remembered for the next start. Shadowsocks 2022 and VMess
@@ -178,7 +554,11 @@ New
   data/filternet; a stale cache, then its built-in global servers, are used
   when that fails. Region names such as `other`, `auto` or `world` mean
   `global`, and an unknown region (HTTP 404) is remembered for a day as the
-  global config instead of being fetched again on every report.
+  global config instead of being fetched again on every report. It also tests
+  aggressive TLS/SNI evasion modes (including anti-fragmentation RST traps on
+  CDN endpoints) and multi-resolver TCP/53, includes a copy-ready circumvention
+  playbook in the HTML report, and runs probes in phases to avoid mobile-network
+  timeouts.
 - The route test (TestRoute) takes the program a connection comes from
   (RouteTestRequest.process: a process name or path, or an Android package),
   so the rules by app match as for its real connection.

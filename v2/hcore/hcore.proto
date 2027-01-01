@@ -154,6 +154,76 @@ message OutboundInfo {
   optional IpInfo server_ipinfo = 32; // where its server is, the address it connects to: its entry; ipinfo is its exit. Unset until looked up, and for a group or a proxy without a single server
   bool upload_queued = 33; // an upload test of it waits for its turn: for a free slot (a few run at once) or for its download test to end; upload_testing once it runs
   bool download_queued = 34; // a download test of it waits for its turn, as upload_queued
+  optional AuthChallenge auth_challenge = 35; // its VPN server waits for more than the user name and password: the app asks the user and answers with AnswerAuthChallenge
+  optional TransferCheck transfer_check = 36; // what the automatic transfer check (setting transfer-check, or the goal speed) last told of it, in this run; unset when it was not checked, which is so for all but the fastest few, and for a group
+  repeated FieldError field_errors = 37; // the fields of its link that could not be read: it runs without them; told also while it works
+}
+
+// FieldError is a field of a proxy's link that could not be read and is not used.
+message FieldError {
+  string name = 1; // as the link has it: fm, dialMode, extra, fm quicParams.congestion, ...
+  string reason = 2; // why, in English, without its value
+}
+
+// AuthChallenge is a form a VPN server (OpenConnect, OpenVPN) shows during the login, such as one for
+// a one-time code. Its login stays open until it is answered or the server gives up. When error also
+// says "authentication failed" without "dynamic challenge required", what it refused is the profile's
+// user name and password: those are corrected in the profile instead.
+message AuthChallenge {
+  string id = 1; // of this form; the next one, after a wrong code too, has another
+  string message = 2; // the server's text; may be empty
+  string error = 3; // why it refused the answer before; empty for the first
+  repeated AuthField fields = 4; // none: the server only wants the user to go on
+  optional AuthBrowser browser = 5; // the user signs in on a web page instead (SSO); there are no fields then
+}
+
+// AuthBrowser is a web page the user signs in on, for a server with single sign-on (SAML). The app opens it
+// in a browser of its own, through SignInProxy, and answers with an AuthBrowserResult once the page reached
+// what the server waits for: one of callback_prefixes, cookies or headers is set.
+message AuthBrowser {
+  string url = 1;
+  repeated string callback_prefixes = 2; // the page goes to an address that starts with one of these, which is final_url of the answer; nothing listens there
+  string final_url = 3; // with cookies: the page they are read on; empty: whichever page has all of them
+  repeated string cookies = 4; // the names of the cookies to answer with, of final_url or else of url
+  repeated string early_cookies = 5; // one of these, wherever the page is, is the whole answer: the sign-in failed
+  repeated string headers = 6; // the response headers of a page to answer with, all of these
+  repeated string alternative_headers = 7; // and at least one of these
+}
+
+message AuthField {
+  string key = 1; // of its value in AnswerAuthChallengeRequest.values
+  string name = 2; // the server's name of it
+  string label = 3; // the server's label; may be empty
+  string kind = 4; // text, password or select
+  string value = 5; // filled in already, or selected
+  repeated AuthChoice options = 6; // of a select
+}
+
+message AuthChoice {
+  string value = 1;
+  string label = 2; // empty: show value
+}
+
+message AnswerAuthChallengeRequest {
+  string tag = 1; // the proxy
+  string id = 2; // AuthChallenge.id
+  map<string, string> values = 3; // for each field, by its key
+  optional AuthBrowserResult browser = 4; // instead of values, for AuthChallenge.browser
+}
+
+message AuthBrowserResult {
+  string final_url = 1; // where the page ended: AuthBrowser.final_url, or the address of the callback; empty for headers and for an early cookie
+  map<string, string> cookies = 2;
+  map<string, string> headers = 3;
+}
+
+message SignInProxyRequest {
+  string tag = 1; // the proxy
+  string id = 2; // AuthChallenge.id
+}
+
+message SignInProxyInfo {
+  int32 port = 1; // of the HTTP proxy, on 127.0.0.1
 }
 
 // ServerUpgrade is a compatibility path (hiddify-sing-box hiddify/sunset) that a proxy takes because
@@ -185,10 +255,12 @@ message OutboundGroup {
   bool Is_expand=5;
   repeated OutboundInfo items = 6;
   bool keep_top_picking = 7; // keep top still goes through the proxies: which of them stay in use is not settled
+  repeated string in_use = 8; // full list only (OutboundsInfo): the tags of the members that carry its connections now: one, or the few a balancer spreads them over; empty when it chooses among all its members for each connection
 }
 message OutboundGroupList{
   repeated OutboundGroup items = 1;
   optional OutboundInfo chain_hop = 2; // main list only: the extra security / unblocker hop the traffic goes through now
+  repeated OutboundInfo detours = 3; // main list only: the proxies that items and chain_hop go through (their detours) and that are not among them: one may wait for the user too
 }
 
 message WarpAccount {
@@ -252,6 +324,18 @@ message ParseResponse {
   // them; the reason holds no part of the link
   int32 skipped_links = 7;
   string skipped_reason = 8;
+  // each of those links; the first 200 when there are more
+  repeated SkippedLink skipped = 9;
+}
+
+// A link that could not be read. It holds no part of the link but its name.
+message SkippedLink {
+  // its place among the configs of the content, from 1; comments and blank lines are not counted;
+  // 0 when it is not known (an Xray outbound, a Clash relay group)
+  int32 number = 1;
+  string reason = 2;
+  // the name the link has, for the user and not for a log; empty when it has none
+  string name = 3;
 }
 
 message EncodifyEncodeRequest {
@@ -355,6 +439,7 @@ message UrlTestRequest {
 message SpeedTestRequest {
   string tag = 1; // a proxy, or a group: each of its proxies; none: the proxy the selection uses
   int64 size = 2; // bytes to move through each; 1 MB when 0, at most 50 MB
+  int32 parallel = 3; // how many proxies to measure at once; 1 when 0, at most 10. More end sooner, but share the link, so each shows less than it can
 }
 
 message GenerateWarpConfigRequest {
@@ -533,6 +618,10 @@ message FetchUrlRequest {
   // connection, with the name looked up by a DNS query sent into the VPN (the connection's DNS,
   // not the device's).
   bool vpn = 7;
+  // For a subscription: other clients to ask as when the answer to user_agent has fewer than 3
+  // usable proxies, none, or is refused (4xx, but 401, 407 and 429). The answer with the most usable
+  // proxies is returned, that of user_agent on a tie. Empty to ask as user_agent only.
+  repeated string other_user_agents = 8;
 }
 
 message HttpHeader {
@@ -604,7 +693,7 @@ enum ServiceStatus {
 }
 
 message ServiceCheckResult {
-  string id = 1; // chatgpt, claude, gemini, grok, copilot, antigravity, notebooklm, qwen, meta_ai, netflix, youtube_premium, youtube_music, spotify, prime_video, tiktok, google_search, wikipedia_editing, steam, playstation, ip_type
+  string id = 1; // chatgpt, claude, gemini, grok, copilot, antigravity, notebooklm, qwen, meta_ai, perplexity, netflix, youtube_premium, youtube_music, spotify, prime_video, tiktok, discord, telegram, linkedin, google_search, wikipedia_editing, steam, playstation, aws, ip_type
   ServiceCategory category = 2;
   ServiceStatus status = 3;
   string region = 4; // the country the service places the proxy in, ISO 3166 alpha-2 upper case; empty when unknown
@@ -626,6 +715,7 @@ message ServiceCheckStep {
   string server = 9; // the Server header: cloudflare, a CDN, the service's own
   repeated string found = 10; // the text in the answer the verdict rests on
   string excerpt = 11; // the start of a short text or JSON answer
+  string method = 12; // GET or POST; empty from an older core, which only showed GET
 }
 
 message ServiceCheckReport {
@@ -782,6 +872,16 @@ message CloseConnectionRequest {
   bool all = 2; // close every connection
 }
 
+message TagInProfileRequest {
+  string tag = 1; // a proxy that runs, as OutboundInfo.tag
+  string config_content = 2; // the profile as saved now; the VPN core can not read the app's folder
+}
+
+message TagInProfileResponse {
+  string tag = 1; // the proxy's tag in that content; empty with an error
+  string error = 2; // why there is none, such as a proxy the profile no longer has
+}
+
 // Where a connection to a domain or an address would go, without opening it.
 message RouteTestRequest {
   string target = 1; // a domain, an IP address, host:port or a URL
@@ -790,6 +890,15 @@ message RouteTestRequest {
   // the program the connection comes from, for the rules by app: a process name or path (chrome,
   // chrome.exe, /usr/bin/firefox) or an Android package name (com.android.chrome); none when empty
   string process = 4;
+  // the IP address the program connects to: with a domain target it is used instead of asking DNS,
+  // with an empty target it is what is tested; none when empty
+  string address = 5;
+  // while the core is not running, the route is tested on the config of this profile, as a start would
+  // build it, with nothing opened and no DNS asked; without it, such a test fails
+  string config_path = 6;
+  // with config_path: the settings to build it with, as ChangeHiddifySettings takes them; they are not
+  // kept. The current ones when empty
+  string hiddify_settings_json = 7;
 }
 
 message RouteTestDnsRule {
@@ -817,6 +926,11 @@ message RouteTestResponse {
   string outbound = 11; // the outbound the route chose; empty for a reject or a DNS hijack
   repeated string chain = 12; // the outbound, then what each group in it selects now
   string error = 13; // why such a connection would fail (rejected, no such outbound), or why the test could not run
+  // tested on the config of config_path, with the core not running: DNS was not asked, so a domain with
+  // no address given meets no rule by IP address
+  bool offline = 14;
+  // offline: the rule sets the route rules use that could not be downloaded; they matched nothing
+  repeated string missing_rule_sets = 15;
 }
 
 // A command for the running app, from the command line (HiddifyCli app <command> [args]).
@@ -863,4 +977,12 @@ message DownloadFileProgress {
   int32 status_code = 6;
   // with done: how the file came, as FetchUrlResponse.via
   string via = 7;
+}
+
+// TransferCheck is a result of the automatic transfer check: a small upload, download or both through
+// the fastest proxies after the periodic URL tests. It is not a speed test: time_ms includes connecting.
+message TransferCheck {
+  bool passed = 1;
+  int32 time_ms = 2; // how long its transfers took when it passed; 0 otherwise
+  int64 at = 3; // when it was checked, in Unix milliseconds
 }

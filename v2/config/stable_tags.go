@@ -17,8 +17,8 @@ import (
 // update that adds, removes or reorders a link renumbers every link after it, so every proxy
 // looked changed: the hot reload replaced them all, their pings went back to cached, and the
 // whole list was tested again, which also made keep top pick anew. StableProxyTags gives a proxy
-// of the new profile the tag it had in the previous one when its options are the same (the tag
-// and the detour aside, the detour being the previous link of a chain, renamed with it), so the
+// of the new profile the tag it had in the previous one when its options are the same, and those of
+// the proxies it connects through (their tags aside: they are renamed too), so the
 // hot reload keeps its instance and its ping. A new proxy whose tag an old one took gets a free
 // number. References follow the renaming: detours, group members, route and selector targets.
 
@@ -62,10 +62,14 @@ func StableProxyTags(ctx context.Context, input *option.Options, previous []Prox
 }
 
 // ProxyItem is a proxy of a profile: its tag and its fingerprint, a hash of its options but the
-// tag and the detour. Keep top keeps its pick by the same fingerprint.
+// tags, with the fingerprint of what it connects through: two ways to one server are two proxies, and
+// one taken for the other gave the user's pick another exit, or another country to pass. Keep top keeps
+// its pick by the same fingerprint.
 type ProxyItem struct {
 	Tag         string
 	Fingerprint string
+	// own is the fingerprint without what it connects through
+	own string
 }
 
 // Fingerprints are the items by tag, as keep top keeps them.
@@ -77,78 +81,114 @@ func Fingerprints(items []ProxyItem) map[string]string {
 	return fingerprints
 }
 
+// profileItems are ProxyItems of a profile's options.
+func profileItems(ctx context.Context, input *option.Options) ([]ProxyItem, error) {
+	raw, err := input.MarshalJSONContext(ctx)
+	if err != nil {
+		return nil, err
+	}
+	var tree map[string]any
+	if err := json.Unmarshal(raw, &tree); err != nil {
+		return nil, err
+	}
+	return ProxyItems(tree), nil
+}
+
 // ProxyItems are the profile's proxies in tree, the profile's options as a JSON tree.
 func ProxyItems(tree map[string]any) []ProxyItem {
 	var items []ProxyItem
+	objects := map[string]map[string]any{}
 	for _, key := range []string{"outbounds", "endpoints"} {
 		list, _ := tree[key].([]any)
 		for _, entry := range list {
-			object, ok := entry.(map[string]any)
-			if !ok {
-				continue
-			}
+			object, _ := entry.(map[string]any)
 			tag, _ := object["tag"].(string)
 			typ, _ := object["type"].(string)
-			if tag == "" || !isUserProxy(tag, typ) {
+			if tag == "" {
 				continue
 			}
-			copied := make(map[string]any, len(object))
-			for k, v := range object {
-				if k != "tag" && k != "detour" && k != "handshake_detour" {
-					copied[k] = v
-				}
+			objects[tag] = object
+			if isUserProxy(tag, typ) {
+				items = append(items, ProxyItem{Tag: tag})
 			}
-			// a warp endpoint's masque.handshake_detour names a numbered helper, as a detour does
-			if masque, ok := copied["masque"].(map[string]any); ok {
-				if _, ok := masque["handshake_detour"]; ok {
-					stripped := make(map[string]any, len(masque))
-					for k, v := range masque {
-						if k != "handshake_detour" {
-							stripped[k] = v
-						}
-					}
-					copied["masque"] = stripped
-				}
-			}
-			content, err := json.Marshal(copied) // encoding/json sorts the keys
-			if err != nil {
-				continue
-			}
-			sum := sha256.Sum256(content)
-			items = append(items, ProxyItem{Tag: tag, Fingerprint: hex.EncodeToString(sum[:])})
 		}
+	}
+	fingerprints := map[string]string{}
+	for i := range items {
+		items[i].Fingerprint = fingerprintOf(items[i].Tag, objects, fingerprints)
+		items[i].own = fingerprints[ownFingerprint+items[i].Tag]
 	}
 	return items
 }
 
-// stableRenaming maps the new tags to the old ones of the same proxies, in order of appearance
-// for repeated ones, and a new proxy whose tag an old one takes to a free one.
-func stableRenaming(oldItems, newItems []ProxyItem) map[string]string {
-	oldByFingerprint := make(map[string][]string)
-	for _, item := range oldItems {
-		oldByFingerprint[item.Fingerprint] = append(oldByFingerprint[item.Fingerprint], item.Tag)
+// ownFingerprint is before a tag in the fingerprints made for the one of its options alone.
+const ownFingerprint = "own\x00"
+
+// fingerprintOf is the fingerprint of the outbound or endpoint tag (see ProxyItem); done has those made.
+func fingerprintOf(tag string, objects map[string]map[string]any, done map[string]string) string {
+	if tag == "" {
+		return ""
 	}
+	if fingerprint, ok := done[tag]; ok {
+		return fingerprint
+	}
+	object, ok := objects[tag]
+	if !ok {
+		return "missing"
+	}
+	done[tag] = "loop" // for one that comes back to itself, which the engine refuses
+	copied := make(map[string]any, len(object))
+	for k, v := range object {
+		if k != "tag" && k != "detour" && k != "handshake_detour" {
+			copied[k] = v
+		}
+	}
+	hops := []string{referenceTag(object["detour"]), referenceTag(object["handshake_detour"])}
+	// a warp endpoint's masque.handshake_detour names a numbered helper, as a detour does
+	if masque, ok := copied["masque"].(map[string]any); ok && masque["handshake_detour"] != nil {
+		stripped := make(map[string]any, len(masque))
+		for k, v := range masque {
+			if k != "handshake_detour" {
+				stripped[k] = v
+			}
+		}
+		copied["masque"] = stripped
+		hops = append(hops, referenceTag(masque["handshake_detour"]))
+	}
+	hash := sha256.New()
+	content, _ := json.Marshal(copied) // encoding/json sorts the keys; what it made of JSON can be written
+	hash.Write(content)
+	done[ownFingerprint+tag] = hex.EncodeToString(hash.Sum(nil))
+	for _, hop := range hops {
+		hash.Write([]byte{0})
+		hash.Write([]byte(fingerprintOf(hop, objects, done)))
+	}
+	done[tag] = hex.EncodeToString(hash.Sum(nil))
+	return done[tag]
+}
+
+// stableRenaming maps the new tags to the old ones of the same proxies (matchedTags), and a new proxy
+// whose tag an old one takes to a free one.
+func stableRenaming(oldItems, newItems []ProxyItem) map[string]string {
+	matched := matchedTags(oldItems, newItems)
 	rename := make(map[string]string)
 	taken := make(map[string]bool)
-	var unmatched []string
-	for _, item := range newItems {
-		if tags := oldByFingerprint[item.Fingerprint]; len(tags) > 0 {
-			oldTag := tags[0]
-			oldByFingerprint[item.Fingerprint] = tags[1:]
-			taken[oldTag] = true
-			if oldTag != item.Tag {
-				rename[item.Tag] = oldTag
-			}
-			continue
+	for tag, oldTag := range matched {
+		taken[oldTag] = true
+		if oldTag != tag {
+			rename[tag] = oldTag
 		}
-		unmatched = append(unmatched, item.Tag)
 	}
 	if len(rename) == 0 {
 		return rename
 	}
 	// a new proxy keeps its tag unless a matched one took it
 	highest := highestTagNumber(oldItems, newItems)
-	for _, tag := range unmatched {
+	for _, item := range newItems {
+		tag := item.Tag
+		if _, isOld := matched[tag]; isOld {
+			continue
+		}
 		if !taken[tag] {
 			taken[tag] = true
 			continue
@@ -160,6 +200,89 @@ func stableRenaming(oldItems, newItems []ProxyItem) map[string]string {
 		_, highest, _ = splitNumberedTag(candidate)
 	}
 	return rename
+}
+
+// matchedTags maps the tags of the new items that are proxies of the old ones too to the tags they have
+// there, in order of appearance for repeated ones.
+func matchedTags(oldItems, newItems []ProxyItem) map[string]string {
+	oldByFingerprint := make(map[string][]string)
+	for _, item := range oldItems {
+		oldByFingerprint[item.Fingerprint] = append(oldByFingerprint[item.Fingerprint], item.Tag)
+	}
+	matched := make(map[string]string)
+	taken := make(map[string]bool)
+	var unmatched []ProxyItem
+	for _, item := range newItems {
+		if tags := oldByFingerprint[item.Fingerprint]; len(tags) > 0 {
+			oldByFingerprint[item.Fingerprint] = tags[1:]
+			taken[tags[0]] = true
+			matched[item.Tag] = tags[0]
+			continue
+		}
+		unmatched = append(unmatched, item)
+	}
+	sameButTheirHops(unmatched, oldItems, taken, func(item ProxyItem, oldTag string) {
+		matched[item.Tag] = oldTag
+	})
+	return matched
+}
+
+// TagInProfile is the tag that input, the profile as saved now, has for the proxy that runs as tag; running
+// are the proxies as StableProxyTags returned them for the run. A tag alone does not tell: a running proxy
+// keeps the tag it had before an update that renamed or renumbered it, and another one of the saved profile
+// may have that tag now. A proxy whose options changed too is known by its name, when no other proxy has it on
+// either side. Empty when the profile does not have the proxy.
+func TagInProfile(ctx context.Context, input *option.Options, running []ProxyItem, tag string) (string, error) {
+	saved, err := profileItems(ctx, input)
+	if err != nil {
+		return "", err
+	}
+	matched := matchedTags(running, saved)
+	for _, item := range saved {
+		if runningTag, runs := matched[item.Tag]; runs && runningTag == tag {
+			return item.Tag, nil
+		}
+	}
+	name, _, _ := splitNumberedTag(tag)
+	named := func(items []ProxyItem) (tags []string) {
+		for _, item := range items {
+			if itemName, _, _ := splitNumberedTag(item.Tag); itemName == name {
+				tags = append(tags, item.Tag)
+			}
+		}
+		return tags
+	}
+	inRunning, inSaved := named(running), named(saved)
+	if len(inRunning) == 1 && inRunning[0] == tag && len(inSaved) == 1 {
+		if _, isOther := matched[inSaved[0]]; !isOther {
+			return inSaved[0], nil
+		}
+	}
+	return "", nil
+}
+
+// sameButTheirHops tells the old tags of the proxies whose hop changed, such as a front server that got
+// another address: the one that is like it in everything else, its name included, when there is no other on
+// either side it could be taken for.
+func sameButTheirHops(unmatched, oldItems []ProxyItem, taken map[string]bool, found func(item ProxyItem, oldTag string)) {
+	like := func(item ProxyItem) string {
+		name, _, _ := splitNumberedTag(item.Tag)
+		return item.own + name
+	}
+	oldTags, newItems := map[string][]string{}, map[string][]ProxyItem{}
+	for _, item := range oldItems {
+		if !taken[item.Tag] {
+			oldTags[like(item)] = append(oldTags[like(item)], item.Tag)
+		}
+	}
+	for _, item := range unmatched {
+		newItems[like(item)] = append(newItems[like(item)], item)
+	}
+	for key, items := range newItems {
+		if tags := oldTags[key]; len(items) == 1 && len(tags) == 1 {
+			found(items[0], tags[0])
+		}
+	}
 }
 
 // splitNumberedTag splits a numbered tag ("x § 12") into its name and number; numbered is false
@@ -209,9 +332,9 @@ func renameReferences(tree map[string]any, rename map[string]string) {
 		if !referenceKeys[key] {
 			return true
 		}
-		if tag, ok := field.(string); ok {
+		if tag := referenceTag(field); tag != "" {
 			if to, renamed := rename[tag]; renamed {
-				object[key] = to
+				object[key] = withReferenceTag(field, to)
 			}
 			return false
 		}
@@ -228,10 +351,10 @@ func renameMembers(field any, rename map[string]string) bool {
 	}
 	tags := false
 	for i, item := range list {
-		if tag, ok := item.(string); ok {
+		if tag := referenceTag(item); tag != "" {
 			tags = true
 			if to, renamed := rename[tag]; renamed {
-				list[i] = to
+				list[i] = withReferenceTag(item, to)
 			}
 		}
 	}

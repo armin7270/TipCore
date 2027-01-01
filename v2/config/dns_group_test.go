@@ -74,7 +74,8 @@ func TestBuildConfigDNSGroups(t *testing.T) {
 	}{
 		// and ends with DoH on 443, all a proxy that carries only ports 80 and 443 can reach
 		DNSMultiRemoteTag: {2, []string{C.DNSTypeTCP, C.DNSTypeTCP, C.DNSTypeUDP, C.DNSTypeUDP, C.DNSTypeTLS, C.DNSTypeTLS, C.DNSTypeHTTPS, C.DNSTypeHTTPS, C.DNSTypeHTTPS}},
-		DNSMultiDirectTag: {0, []string{C.DNSTypeUDP, C.DNSTypeTCP, C.DNSTypeTLS, C.DNSTypeUDP, C.DNSTypeTCP, C.DNSTypeTLS}},
+		// and ends with the system resolver (hiddify-app#3081)
+		DNSMultiDirectTag: {0, []string{C.DNSTypeUDP, C.DNSTypeTCP, C.DNSTypeTLS, C.DNSTypeUDP, C.DNSTypeTCP, C.DNSTypeTLS, C.DNSTypeLocal}},
 	}
 	selectedTags := map[string]string{DNSMultiRemoteTag: DNSRemoteTag, DNSMultiDirectTag: DNSDirectTag}
 	for tag, want := range groups {
@@ -104,13 +105,13 @@ func TestBuildConfigDNSGroups(t *testing.T) {
 		}
 	}
 	// remote members dial through the main selector, the DoH on 443 too (hiddify-app#2634)
-	if d := servers[DNSMultiRemoteTag+"-1"].Options.(*option.RemoteDNSServerOptions).Detour; d != OutboundSelectTag {
+	if d := servers[DNSMultiRemoteTag+"-1"].Options.(*option.RemoteDNSServerOptions).Detour; d.Tag != OutboundSelectTag {
 		t.Fatalf("remote tcp member detour = %q, want %q", d, OutboundSelectTag)
 	}
 	// the DoH members too, on 443, with extra security off (hiddify-app#2634)
 	for _, name := range []string{"google", "rethinkdns", "cloudflare"} {
 		doh := servers[DNSRemoteViaProfileTag+"-"+name].Options.(*option.RemoteHTTPSDNSServerOptions)
-		if doh.Detour != OutboundSelectTag {
+		if doh.Detour.Tag != OutboundSelectTag {
 			t.Fatalf("remote DoH member %s detour = %q, want %q", name, doh.Detour, OutboundSelectTag)
 		}
 		if doh.ServerPort != 0 && doh.ServerPort != 443 {
@@ -183,7 +184,7 @@ func TestBuildConfigRemoteDNSNameResolvedThroughProxy(t *testing.T) {
 		for _, server := range options.DNS.Servers {
 			dialer := dnsDialer(server)
 			// the WARP config's own lookup goes its own way, before any proxy is up
-			if dialer == nil || dialer.Detour == "" || server.Tag == DNSRemoteNoWarpTag {
+			if dialer == nil || dialer.Detour.Tag == "" || server.Tag == DNSRemoteNoWarpTag {
 				continue
 			}
 			if dialer.DomainResolver == nil || dialer.DomainResolver.Server == "" {
@@ -193,7 +194,7 @@ func TestBuildConfigRemoteDNSNameResolvedThroughProxy(t *testing.T) {
 			if !ok {
 				t.Fatalf("%s: %s resolves its name with %q, which is not a server", remote, server.Tag, dialer.DomainResolver.Server)
 			}
-			if d := dnsDialer(resolver); d == nil || d.Detour == "" {
+			if d := dnsDialer(resolver); d == nil || d.Detour.Tag == "" {
 				t.Fatalf("%s: %s dials through %q but resolves its name with %s, outside the tunnel", remote, server.Tag, dialer.Detour, resolver.Tag)
 			}
 		}
@@ -203,5 +204,132 @@ func TestBuildConfigRemoteDNSNameResolvedThroughProxy(t *testing.T) {
 				t.Fatalf("%s: remote resolves its name with %+v, want %s", remote, d.DomainResolver, DNSRemoteTagFallback)
 			}
 		}
+	}
+}
+
+// With remote-dns-only the user's remote DNS server is the only one asked: no other transport of its
+// host and no public resolver, which took over from a NextDNS DoH server after one failure and kept
+// answering (hiddify-app#3058). The direct group keeps its fallbacks.
+func TestBuildConfigRemoteDNSOnly(t *testing.T) {
+	for _, chain := range []string{ChainStatusOff, ChainStatusExtraSecurity} {
+		for _, remote := range []string{"https://dns.example.com/abc123", "tcp://9.9.9.9", "local"} {
+			opts := DefaultHiddifyOptions()
+			opts.RemoteDnsAddress = remote
+			opts.RemoteDnsOnly = true
+			opts.ChainStatus = chain
+			opts.ExtraSecurity.Mode = ChainModePsiphon
+			options, err := BuildConfig(libbox.BaseContext(nil), opts, &ReadOptions{Content: chainTestProfile})
+			if err != nil {
+				t.Fatalf("%s %s: BuildConfig: %v", chain, remote, err)
+			}
+			if err := libbox.CheckConfigOptions(options); err != nil {
+				t.Fatalf("%s %s: sing-box rejected the config: %v", chain, remote, err)
+			}
+			var direct []string
+			for _, server := range options.DNS.Servers {
+				switch server.Tag {
+				case DNSMultiRemoteTag:
+					if got := server.Options.(*option.GroupDNSServerOptions).Servers; !slices.Equal(got, []string{DNSRemoteTag}) {
+						t.Fatalf("%s %s: remote group %v, want only %s", chain, remote, got, DNSRemoteTag)
+					}
+				case DNSMultiDirectTag:
+					direct = server.Options.(*option.GroupDNSServerOptions).Servers
+				}
+			}
+			if len(direct) < 2 {
+				t.Fatalf("%s %s: direct group %v lost its fallbacks", chain, remote, direct)
+			}
+			if options.DNS.Final != DNSMultiRemoteTag {
+				t.Fatalf("%s %s: DNS final %q", chain, remote, options.DNS.Final)
+			}
+		}
+	}
+}
+
+// remoteGroupServers builds the config of a profile and gives the addresses of its remote DNS group in
+// the order they are asked.
+func remoteGroupServers(t *testing.T, profile string, opts *HiddifyOptions) []string {
+	t.Helper()
+	options, err := BuildConfig(libbox.BaseContext(nil), opts, &ReadOptions{Content: profile})
+	if err != nil {
+		t.Fatalf("BuildConfig: %v", err)
+	}
+	if err := libbox.CheckConfigOptions(options); err != nil {
+		t.Fatalf("sing-box rejected the config: %v", err)
+	}
+	servers := map[string]string{}
+	var group []string
+	for _, server := range options.DNS.Servers {
+		switch o := server.Options.(type) {
+		case *option.RemoteDNSServerOptions:
+			servers[server.Tag] = server.Type + "://" + o.Server
+		case *option.RemoteTLSDNSServerOptions:
+			servers[server.Tag] = server.Type + "://" + o.Server
+		case *option.RemoteHTTPSDNSServerOptions:
+			servers[server.Tag] = server.Type + "://" + o.Server
+		case *option.GroupDNSServerOptions:
+			if server.Tag == DNSMultiRemoteTag {
+				group = o.Servers
+			}
+		}
+	}
+	var addresses []string
+	for _, tag := range group {
+		addresses = append(addresses, servers[tag])
+	}
+	return addresses
+}
+
+const (
+	soarTestOutbound = `{"type": "soar", "tag": "soar", "domain": "t.example.com", "public_key": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=", "resolvers": ["9.9.9.9"]}`
+	soarTestProfile  = `{"outbounds": [` + soarTestOutbound + `]}`
+)
+
+// A Soar server carries ports 80 and 443 only by default, and a DNS tunnel little of anything. The DoH
+// servers on 443 were asked last, after four that the server refuses, and no name was ever looked up
+// through a tunnel that worked (hiddify-app#3136).
+func TestBuildConfigDNSTunnelAsksDoHSecond(t *testing.T) {
+	const google, cloudflare, rethink = "https://8.8.8.8", "https://1.1.1.1", "https://sky.rethinkdns.com"
+	chosen := func(address string) *HiddifyOptions {
+		opts := DefaultHiddifyOptions()
+		opts.RemoteDnsAddress = address
+		return opts
+	}
+	for remote, want := range map[string][]string{
+		"tcp://8.8.8.8":                 {"tcp://8.8.8.8", google, cloudflare, rethink},
+		"tcp://9.9.9.9":                 {"tcp://9.9.9.9", google, cloudflare, rethink},
+		"udp://1.1.1.1":                 {"tcp://1.1.1.1", cloudflare, google, rethink}, // the host the user chose first
+		"https://1.1.1.1/dns-query":     {cloudflare, google, rethink, cloudflare},      // the user's own once
+		"https://dns.example/dns-query": {"https://dns.example", google, cloudflare, rethink},
+	} {
+		got := remoteGroupServers(t, soarTestProfile, chosen(remote))
+		if len(got) < 9 || !slices.Equal(got[:4], want) {
+			t.Errorf("remote DNS %s: asked in the order %v, want %v first", remote, got, want)
+		}
+	}
+	// a proxy next to a tunnel, and one in front of it
+	for name, profile := range map[string]string{
+		"mixed":   `{"outbounds": [{"type": "vless", "tag": "v", "server": "198.51.100.7", "server_port": 443, "uuid": "b831381d-6324-4d53-ad4f-8cda48b30811"}, ` + soarTestOutbound + `]}`,
+		"through": `{"outbounds": [{"type": "socks", "tag": "s", "server": "127.0.0.1", "server_port": 1080, "detour": "soar"}, ` + soarTestOutbound + `]}`,
+	} {
+		if got := remoteGroupServers(t, profile, chosen("tcp://8.8.8.8")); got[1] != google {
+			t.Errorf("%s: asked in the order %v, want the DoH second", name, got)
+		}
+	}
+	// without a tunnel nothing changes, and with one server alone there is nothing to order
+	if got := remoteGroupServers(t, chainTestProfile, chosen("tcp://8.8.8.8")); got[1] != "tcp://1.1.1.1" || got[6] != google {
+		t.Errorf("no tunnel: %v", got)
+	}
+	only := chosen("tcp://8.8.8.8")
+	only.RemoteDnsOnly = true
+	if got := remoteGroupServers(t, soarTestProfile, only); !slices.Equal(got, []string{"tcp://8.8.8.8"}) {
+		t.Errorf("remote DNS only: %v", got)
+	}
+	// behind extra security the DoH servers go past the hop: they stay last
+	hop := chosen("tcp://8.8.8.8")
+	hop.ChainStatus = ChainStatusExtraSecurity
+	hop.ExtraSecurity.Mode = ChainModeWarp
+	if got := remoteGroupServers(t, soarTestProfile, hop); got[1] != "tcp://1.1.1.1" || got[len(got)-3] != google {
+		t.Errorf("extra security: %v", got)
 	}
 }

@@ -222,7 +222,8 @@ func TestKillSwitchRestore(t *testing.T) {
 	if in, engages, _ := firewall.counts(); !in || engages != 1 {
 		t.Fatalf("not set again: in=%v engages=%d", in, engages)
 	}
-	if state, _ := firewall.Saved(); !state.Options.AllowLAN || state.Options.TunInterface != config.KillSwitchTunName {
+	if state, _ := firewall.Saved(); !state.Options.AllowLAN || state.Options.TunInterface != config.KillSwitchTunName ||
+		state.Options.TunnelMark != config.KillSwitchTunnelMark {
 		t.Fatalf("set again with %+v", state.Options)
 	}
 	// the user stopped just before the service ended: released
@@ -255,7 +256,7 @@ func TestKillSwitchStopPaths(t *testing.T) {
 
 	// the user's stop
 	s, firewall := running()
-	response, err := s.Stop(context.Background(), &hcommon.Empty{})
+	response, err := s.Stop(context.Background(), &AdminBgStopRequest{})
 	if err != nil || response.Message != "OK" {
 		t.Fatalf("stop %v %v", response, err)
 	}
@@ -295,14 +296,21 @@ func TestKillSwitchStopPaths(t *testing.T) {
 	s.mutex.Lock()
 	_ = s.closeRunning()
 	s.mutex.Unlock()
-	// a stop without an engine (the app cleaning up a start that failed)
-	response, _ = s.Stop(context.Background(), &hcommon.Empty{})
+	// the app cleaning up a start that failed
+	response, _ = s.Stop(context.Background(), &AdminBgStopRequest{KeepKillSwitch: true})
 	settle()
 	if in, _, _ := firewall.counts(); !in || response.Message != "Not Started" || !response.KillSwitchFirewall {
-		t.Fatalf("a stop without an engine released the rule: %v", response)
+		t.Fatalf("the app's stop without an engine released the rule: %v", response)
+	}
+	// the user disconnects after the app stopped the engine by itself: they stayed offline
+	_, _ = s.Stop(context.Background(), &AdminBgStopRequest{})
+	settle()
+	if in, _, _ := firewall.counts(); in {
+		t.Fatal("the user's stop without an engine kept the rule")
 	}
 
 	// the explicit release
+	s, firewall = running()
 	response, err = s.ReleaseKillSwitch(context.Background(), &hcommon.Empty{})
 	if in, _, _ := firewall.counts(); err != nil || in || response.KillSwitchFirewall {
 		t.Fatalf("release %v %v", response, err)
@@ -461,4 +469,46 @@ func TestFinishKillSwitchRelease(t *testing.T) {
 			t.Fatalf("release pending %v: rule in place %v", pending, in)
 		}
 	}
+}
+
+// The app's own stop (it gave up on a start, or on a service that hung) is not the user's: the rule
+// stays, whether the engine runs or still starts (hiddify-app #3106).
+func TestTheAppsOwnStopKeepsTheKillSwitch(t *testing.T) {
+	previous := stopEngine
+	t.Cleanup(func() { stopEngine = previous })
+	stopEngine = func() error { return nil }
+	keep := &AdminBgStopRequest{KeepKillSwitch: true}
+
+	s, firewall := runningService(10 * time.Millisecond)
+	response, err := s.Stop(context.Background(), keep)
+	if err != nil || response.Message != "OK" || s.running.Load() {
+		t.Fatalf("the engine was not stopped: %v %v", response, err)
+	}
+	time.Sleep(100 * time.Millisecond)
+	if in, _, _ := firewall.counts(); !in {
+		t.Fatal("the app's own stop released the rule")
+	}
+
+	// a start under way
+	s, firewall = runningService(10 * time.Millisecond)
+	s.fullCore = false
+	s.setRunning()
+	s.fullStarts.Add(1)
+	if _, err := s.Stop(context.Background(), keep); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(100 * time.Millisecond)
+	if in, _, _ := firewall.counts(); !in {
+		t.Fatal("the app's own stop of a start released the rule")
+	}
+
+	// the user had stopped already: their release goes on
+	s, firewall = runningService(100 * time.Millisecond)
+	if _, err := s.Stop(context.Background(), &AdminBgStopRequest{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Stop(context.Background(), keep); err != nil {
+		t.Fatal(err)
+	}
+	waitReleased(t, firewall, "the app's own stop cancelled the user's")
 }

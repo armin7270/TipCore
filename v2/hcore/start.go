@@ -68,11 +68,12 @@ func StartService(ctx context.Context, in *StartRequest) (*CoreInfoResponse, err
 // queueStartLocked queues a start that a stop called after it cancels; queue must be locked.
 func queueStartLocked(ctx context.Context, in *StartRequest) <-chan operationResult {
 	ctx = withStopSignalLocked(ctx)
+	hopt := static.settings() // of the call: others may be sent, for another profile, before its turn
 	return enqueueLocked(operationStart, "start", func() (*CoreInfoResponse, error) {
 		if err := contextErr(ctx); err != nil {
 			return cancelledStart(err)
 		}
-		return startServiceLocked(ctx, in)
+		return startServiceLocked(ctx, in, hopt)
 	})
 }
 
@@ -105,34 +106,6 @@ func CurrentProfileName() string {
 		return v
 	}
 	return ""
-}
-
-func saveLastStartRequest(in *StartRequest) error {
-	if in.ConfigContent == "" && in.ConfigPath == "" {
-		return nil
-	}
-	currentProfileName.Store(in.ConfigName)
-	settings := db.GetTable[hcommon.AppSettings]()
-	return settings.UpdateInsert(
-		&hcommon.AppSettings{
-			Id:    "lastStartRequestPath",
-			Value: workingRelative(in.ConfigPath),
-		},
-		&hcommon.AppSettings{
-			Id:    "lastStartRequestContent",
-			Value: lastStartContent(in),
-		},
-		&hcommon.AppSettings{
-			Id:    "lastStartRequestName",
-			Value: in.ConfigName,
-		},
-		// a start without a request (Android's tile, shortcut and always-on, an iOS on-demand
-		// start) runs with the user's memory limit setting too, not with the limit always on
-		&hcommon.AppSettings{
-			Id:    "lastStartRequestDisableMemoryLimit",
-			Value: in.DisableMemoryLimit,
-		},
-	)
 }
 
 // workingRelative is path relative to the working directory when it is inside it: the directory
@@ -175,6 +148,7 @@ func loadLastStartRequestIfNeeded(in *StartRequest) (*StartRequest, error) {
 	if in != nil && (in.ConfigContent != "" || in.ConfigPath != "") {
 		return in, nil
 	}
+	lastStart.wait()
 	settings := db.GetTable[hcommon.AppSettings]()
 	lastPath, err := settings.Get("lastStartRequestPath")
 	if err != nil {
@@ -201,8 +175,8 @@ func loadLastStartRequestIfNeeded(in *StartRequest) (*StartRequest, error) {
 	return request, nil
 }
 
-// startServiceLocked starts the core; static.lock must be held.
-func startServiceLocked(ctx context.Context, in *StartRequest) (coreResponse *CoreInfoResponse, err error) {
+// startServiceLocked starts the core with the settings hopt; static.lock must be held.
+func startServiceLocked(ctx context.Context, in *StartRequest, hopt *config.HiddifyOptions) (coreResponse *CoreInfoResponse, err error) {
 	if currentCoreState() != CoreStates_STOPPED {
 		// return errorWrapper(MessageType_ALREADY_STARTED, fmt.Errorf("instance already started"))
 		return &CoreInfoResponse{
@@ -233,7 +207,7 @@ func startServiceLocked(ctx context.Context, in *StartRequest) (coreResponse *Co
 
 	static.previousStartRequest = in
 
-	if static.HiddifyOptions == nil {
+	if hopt == nil {
 		return errorWrapper(
 			MessageType_ERROR_BUILDING_CONFIG,
 			errors.New("HiddifyOptions not initialized"),
@@ -241,7 +215,8 @@ func startServiceLocked(ctx context.Context, in *StartRequest) (coreResponse *Co
 	}
 
 	watch.step("loading the request")
-	options, delegatedProxy, err := buildRunningConfig(ctx, in)
+	requestKey := startRequestKey(in, hopt)
+	options, delegatedProxy, err := buildRunningConfig(ctx, in, hopt)
 	if err != nil {
 		return errorWrapper(MessageType_ERROR_BUILDING_CONFIG, err)
 	}
@@ -265,7 +240,7 @@ func startServiceLocked(ctx context.Context, in *StartRequest) (coreResponse *Co
 	Log(LogLevel_DEBUG, LogType_CORE, "Saving config to ", currentBuildConfigPath)
 
 	saveCurrentConfig(ctx, currentBuildConfigPath, *options)
-	if static.debug && !protectedRun() {
+	if static.debug.Load() && !protectedRun() {
 		pout, err := options.MarshalJSONContext(ctx)
 		if err != nil {
 			return errorWrapper(MessageType_ERROR_BUILDING_CONFIG, err)
@@ -288,9 +263,9 @@ func startServiceLocked(ctx context.Context, in *StartRequest) (coreResponse *Co
 		return cancelledStart(err)
 	}
 	watch.step("preparing the platform and the delay")
-	libbox.SetMemoryLimit(memoryLimitEnabled(C.IsIos, extensionLimits(C.IsIos, static.globalPlatformInterface), in.DisableMemoryLimit))
+	setGoMemoryLimit(memoryLimitEnabled(C.IsIos, extensionLimits(C.IsIos, static.globalPlatformInterface), in.DisableMemoryLimit))
 	startMemoryLog()
-	routerMode := static.HiddifyOptions.RouterMode
+	routerMode := hopt.RouterMode
 	if routerMode {
 		prepareRouterHost()
 	}
@@ -307,7 +282,7 @@ func startServiceLocked(ctx context.Context, in *StartRequest) (coreResponse *Co
 			// the system lacks nftables, iptables or the nfqueue module: the TUN works without
 			// auto_redirect, as it did before, so build the config again and start it once more
 			Log(LogLevel_WARNING, LogType_CORE, "auto-redirect is not available here, starting the TUN without it: ", err.Error())
-			if options, delegatedProxy, err = buildRunningConfig(ctx, in); err == nil {
+			if options, delegatedProxy, err = buildRunningConfig(ctx, in, hopt); err == nil {
 				// a raw config comes back as it was
 				config.DropAutoRedirect(options)
 				saveCurrentConfig(ctx, currentBuildConfigPath, *options)
@@ -362,13 +337,13 @@ func startServiceLocked(ctx context.Context, in *StartRequest) (coreResponse *Co
 		return errorWrapper(MessageType_START_SERVICE, err)
 	}
 	static.startedService.Store(instance)
-	appliedConfig = key
+	appliedConfig, appliedRequest = key, requestKey
 	beat() // the heartbeat of this run starts with it (heartbeat.go)
 	engineApplied(true)
 	rememberProxyDetails(options)
 	recordDelegatedSystemProxy(delegatedProxy)
 	watchEgressRouting(static.Box(), options)
-	if static.debug {
+	if static.debug.Load() {
 		dumpGoroutinesToFile(fmt.Sprint(sWorkingPath, "/data/goroutine-start.log"))
 	}
 	for inb := range options.Inbounds {

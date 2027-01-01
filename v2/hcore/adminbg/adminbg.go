@@ -12,9 +12,11 @@ import (
 	"net"
 	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
+	"github.com/hiddify/hiddify-core/v2/config"
 	"github.com/hiddify/hiddify-core/v2/hcore"
 	"github.com/hiddify/hiddify-core/v2/hello"
 	"github.com/sagernet/sing-box/experimental/libbox"
@@ -112,7 +114,9 @@ func Authenticate(ctx context.Context, secret string) error {
 // tag and asks fixed sites through that proxy), the deep search of a proxy whose search gave up
 // (it takes only a proxy tag), the connection list, closing a connection and the route test (it
 // only asks DNS and walks the rules), turning IPv4 forwarding off on the adapter the engine itself
-// dials through (no argument, undone at the stop), and the diagnostics the app adds to its own report
+// dials through (no argument, undone at the stop), the answer to a VPN server that waits for one (a
+// proxy tag and text for that server only), the tag of a running proxy in a profile sent with the
+// call (only a tag comes back), and the diagnostics the app adds to its own report
 // (AllowCoreRequest limits those to the inline form). Lifecycle, file paths and system proxy
 // settings must never reach the privileged engine over these methods.
 func AllowCoreMethod(method string) error {
@@ -127,7 +131,8 @@ func AllowCoreMethod(method string) error {
 		hcore.Core_CheckServices_FullMethodName, hcore.Core_ClearUsedMarks_FullMethodName,
 		hcore.Core_StartDeepSearch_FullMethodName, hcore.Core_ConnectionsListener_FullMethodName,
 		hcore.Core_CloseConnection_FullMethodName, hcore.Core_TestRoute_FullMethodName,
-		hcore.Core_DisableEgressForwarding_FullMethodName:
+		hcore.Core_DisableEgressForwarding_FullMethodName, hcore.Core_AnswerAuthChallenge_FullMethodName,
+		hcore.Core_SignInProxy_FullMethodName, hcore.Core_TagInProfile_FullMethodName:
 		return nil
 	}
 	return status.Error(codes.PermissionDenied, "method not allowed on the tunnel control service")
@@ -135,8 +140,15 @@ func AllowCoreMethod(method string) error {
 
 // AllowCoreRequest checks the arguments of an allowed call. Diagnostics are only returned inline:
 // a destination path would let the caller write as the privileged engine anywhere, and extra
-// files would let it put its own files there.
+// files would let it put its own files there. A route is tested on the running config only: a path
+// would let the caller have the privileged engine read any file.
 func AllowCoreRequest(method string, req any) error {
+	if method == hcore.Core_TestRoute_FullMethodName {
+		if route, ok := req.(*hcore.RouteTestRequest); !ok || route.ConfigPath != "" {
+			return status.Error(codes.PermissionDenied, "only the running config's routes on the tunnel control service")
+		}
+		return nil
+	}
 	if method != hcore.Core_ExportDiagnostics_FullMethodName {
 		return nil
 	}
@@ -152,6 +164,7 @@ func ServerOptions(secret string, allow func(string) error) []grpc.ServerOption 
 		allow = AllowCoreMethod
 	}
 	return []grpc.ServerOption{
+		grpc.MaxRecvMsgSize(hcore.MaxMessageSize),
 		grpc.UnaryInterceptor(func(ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
 			if err := Authenticate(ctx, secret); err != nil {
 				return nil, err
@@ -245,30 +258,105 @@ func applyLocked(cancel context.Context, options *Options, platform libbox.Platf
 // and Linux it cannot set the user's system proxy (the user's D-Bus/Wayland session and registry
 // are out of its reach), so every system proxy in the config, the app's and a profile's own inbound
 // beside the TUN, is handed to the app's core, which runs as the user. macOS sets it from root
-// (networksetup applies to every user), but its VPN never asks for one. No privileged listener on
-// the LAN either, even if the option came from a custom profile.
+// (networksetup applies to every user), but its VPN never asks for one. On the local network it
+// listens only on the port that asks for a password (hardenLANSharing).
 func applySettings(options *Options) error {
-	var settings map[string]any
-	if err := json.Unmarshal([]byte(options.SettingsJSON), &settings); err != nil {
-		return err
-	}
-	settings["enable-tun"] = !options.ProxyOnly
-	settings["enable-tun-service"] = false
-	if hcore.SystemProxyDelegationSupported() {
-		settings["delegate-system-proxy"] = true
-	} else {
-		settings["set-system-proxy"] = false
-	}
-	settings["allow-connection-from-lan"] = false
-	settings["tproxy-port"] = 0
-	settingsBytes, err := json.Marshal(settings)
+	settings, err := hardenedSettings(options)
 	if err != nil {
 		return err
 	}
 	_, err = hcore.ChangeHiddifySettings(&hcore.ChangeHiddifySettingsRequest{
-		HiddifySettingsJson: string(settingsBytes),
+		HiddifySettingsJson: settings,
 	}, false)
 	return err
+}
+
+// hardenedSettings are the settings applySettings applies.
+func hardenedSettings(options *Options) (string, error) {
+	var settings map[string]any
+	if err := json.Unmarshal([]byte(options.SettingsJSON), &settings); err != nil {
+		return "", err
+	}
+	if settings == nil { // "null"
+		settings = map[string]any{}
+	}
+	hardened := map[string]any{
+		"enable-tun":         !options.ProxyOnly,
+		"enable-tun-service": false,
+	}
+	if hcore.SystemProxyDelegationSupported() {
+		hardened["delegate-system-proxy"] = true
+	} else {
+		hardened["set-system-proxy"] = false
+	}
+	hardenLANSharing(hardened, SharedPort(options.SettingsJSON) > 0)
+	hardenPaths(settings, hardened)
+	for name, value := range hardened {
+		deleteSetting(settings, name)
+		settings[name] = value
+	}
+	settingsBytes, err := json.Marshal(settings)
+	return string(settingsBytes), err
+}
+
+// hardenPaths has the engine write and read only in its own folder, whatever the settings say: they come
+// from any program of the user's, and root wrote the log to the file they named. The chain hop's profile
+// comes as its content; the engine can not know whose the file at a path is. What a profile names itself
+// is config.KeepInItsPlace's, but for a full config's own inbounds, DNS and route, which name files too
+// and serve a folder's: the app never asks for one, so root runs none.
+func hardenPaths(settings, hardened map[string]any) {
+	hardened["log-file"] = config.DefaultHiddifyOptions().LogFile
+	hardened["enable-full-config"] = false
+	for _, hop := range []string{"extra-security", "unblocker"} {
+		eachSetting(settings, hop, func(options map[string]any) {
+			eachSetting(options, "profile", func(profile map[string]any) { deleteSetting(profile, "path") })
+		})
+	}
+}
+
+// eachSetting calls run with every object that is read as the setting name: encoding/json takes a name in
+// any case, and so more than one.
+func eachSetting(settings map[string]any, name string, run func(map[string]any)) {
+	for key, value := range settings {
+		if object, ok := value.(map[string]any); ok && strings.EqualFold(key, name) {
+			run(object)
+		}
+	}
+}
+
+// deleteSetting removes the setting name in any case (see eachSetting).
+func deleteSetting(settings map[string]any, name string) {
+	for key := range settings {
+		if strings.EqualFold(key, name) {
+			delete(settings, key)
+		}
+	}
+}
+
+// SharedPort is the port a root engine shares the VPN on with the local network, 0 for none: the
+// user turned LAN sharing on (a profile cannot, see the app's ProfileParser.allowedOverrideConfigs)
+// and the port asks for a password. Without one, any device of the network could use a program that
+// runs as root, so it stays closed.
+func SharedPort(settingsJSON string) uint16 {
+	options := config.DefaultHiddifyOptions()
+	if err := json.Unmarshal([]byte(settingsJSON), options); err != nil {
+		return 0
+	}
+	if !options.AllowConnectionFromLAN || options.ProxySecret == "" {
+		return 0
+	}
+	return options.LanSharingPort
+}
+
+// hardenLANSharing leaves the shared port the only one the local network reaches: redirect and
+// direct take no password, and listen on every address while the VPN is shared. tproxy never opens.
+func hardenLANSharing(settings map[string]any, shared bool) {
+	settings["allow-connection-from-lan"] = shared
+	settings["tproxy-port"] = 0
+	if shared {
+		settings["redirect-port"] = 0
+		settings["direct-port"] = 0
+	}
 }
 
 // Reload applies a new configuration to the running engine without restarting it: the same request

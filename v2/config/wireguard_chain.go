@@ -102,12 +102,12 @@ func tunnelOf(endpoint option.Endpoint) (*tunnel, bool) {
 	t := &tunnel{tag: endpoint.Tag, warp: isWarp(endpoint)}
 	switch opts := endpoint.Options.(type) {
 	case *option.WireGuardEndpointOptions:
-		t.detour, t.mtu, t.fallback = opts.Detour, &opts.MTU, &opts.FallbackAddress
+		t.detour, t.mtu, t.fallback = opts.Detour.Tag, &opts.MTU, &opts.FallbackAddress
 		for i := range opts.Peers {
 			t.address = append(t.address, &opts.Peers[i].Address)
 		}
 	case *option.AwgEndpointOptions:
-		t.detour, t.mtu = opts.Detour, &opts.MTU
+		t.detour, t.mtu = opts.Detour.Tag, &opts.MTU
 		for i := range opts.Peers {
 			t.address = append(t.address, &opts.Peers[i].Address)
 		}
@@ -138,16 +138,20 @@ func (t *tunnel) overhead() uint32 {
 // Options a config sets itself are kept.
 func warpBehindDetour(outbounds []option.Outbound, endpoints []option.Endpoint) {
 	for _, outbound := range outbounds {
-		if options, isMASQUE := outbound.Options.(*option.MASQUEOutboundOptions); isMASQUE && options.Detour != "" && options.Scanner != nil {
+		if options, isMASQUE := outbound.Options.(*option.MASQUEOutboundOptions); isMASQUE && options.Detour.Tag != "" && options.Scanner != nil {
 			options.Scanner.Enabled = false
 		}
 	}
 	for _, endpoint := range endpoints {
 		options, isWarp := endpoint.Options.(*option.WARPEndpointOptions)
-		if !isWarp || endpoint.Type != C.TypeWARP || options.Detour == "" {
+		if !isWarp || endpoint.Type != C.TypeWARP || options.Detour.Tag == "" {
 			continue
 		}
 		if options.Scanner != nil {
+			// the one port the scanner was to search is the link's (see keepWarpPort)
+			if options.Scanner.Enabled && options.Server == "" && options.ServerPort == 0 && len(options.Scanner.Ports) == 1 {
+				options.ServerPort = options.Scanner.Ports[0]
+			}
 			options.Scanner.Enabled = false
 			options.Scanner.SearchNoise = false
 		}
